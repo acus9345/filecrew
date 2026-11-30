@@ -1,0 +1,78 @@
+use clap::{Parser, Subcommand};
+use filecrew::{DoOpts, SeeOpts};
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// See and edit .docx/.xlsx files by ref, keeping the original intact.
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print a compact tree with refs (p3, t1.r2.c3, s1.B3).
+    See {
+        file: PathBuf,
+        /// Zoom in on one ref: p12, t2, t2.r3.c2, img1, s1, s1.A1:D20, s1.B3.
+        r#ref: Option<String>,
+        /// Max characters to print.
+        #[arg(long, default_value_t = filecrew::DEFAULT_BUDGET)]
+        budget: usize,
+        /// Print everything (no budget).
+        #[arg(long)]
+        full: bool,
+    },
+    /// Run edits in one batch, e.g. "set t2.r3.c2 '41%'; replace p12 'Final'". Use - to read ops from stdin.
+    Do {
+        file: PathBuf,
+        ops: String,
+        /// Preview: print the changes, save nothing.
+        #[arg(long)]
+        dry: bool,
+        /// Save to another file instead of in place.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// List the formats filecrew can edit.
+    Formats,
+    /// Run as a stdio MCP server.
+    Mcp,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Cmd::See { file, r#ref, budget, full } => filecrew::see(&file, &SeeOpts { focus: r#ref, budget, full }),
+        Cmd::Do { file, ops, dry, out } => {
+            let ops = if ops == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).map(|_| s).map_err(Into::into)
+            } else {
+                Ok(ops)
+            };
+            ops.and_then(|ops| filecrew::run_do(&file, &ops, &DoOpts { dry, out }))
+        }
+        Cmd::Formats => Ok(filecrew::SUPPORTED
+            .iter()
+            .map(|(e, d)| format!(".{e}  {d}"))
+            .collect::<Vec<_>>()
+            .join("\n")),
+        Cmd::Mcp => filecrew::mcp::serve().map(|_| String::new()),
+    };
+    match res {
+        Ok(s) => {
+            if !s.is_empty() {
+                println!("{s}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

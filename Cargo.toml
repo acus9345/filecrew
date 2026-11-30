@@ -1,0 +1,26 @@
+[package]
+name = "filecrew"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["acus9345"]
+repository = "https://github.com/acus9345/filecrew"
+readme = "README.md"
+description = "Edit .docx and .xlsx files from AI agents by ref, keeping every untouched byte of the original."
+keywords = ["docx", "xlsx", "ooxml", "mcp", "cli"]
+categories = ["command-line-utilities", "parsing"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+quick-xml = "0.38"
+serde_json = "1"
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
