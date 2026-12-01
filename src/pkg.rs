@@ -6,7 +6,7 @@
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zip::ZipArchive;
 use zip::write::SimpleFileOptions;
@@ -54,7 +54,7 @@ impl Package {
     fn index(&self, name: &str) -> Option<usize> {
         self.zip
             .index_for_name(name)
-            .or_else(|| (0..self.zip.len()).find(|&i| self.zip.name_for_index(i).is_some_and(|n| n.eq_ignore_ascii_case(name))))
+            .or_else(|| (0..self.zip.len()).find(|&i| self.zip.name_for_index(i).is_some_and(|n| n.is_ok_and(|n| n.eq_ignore_ascii_case(name)))))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -88,7 +88,7 @@ impl Package {
         let mut kept = 0;
         for i in 0..zip.len() {
             let f = zip.by_index_raw(i)?;
-            let name = f.name().to_string();
+            let name = f.name()?.to_string();
             if changes.removed.contains(&name) {
                 continue;
             }
@@ -134,25 +134,92 @@ fn verify(bytes: &[u8], entries: usize, changes: &Changes) -> Result<()> {
     Ok(())
 }
 
+/// Most symbolic links `atomic_write` follows before giving up (as Linux does).
+const MAX_LINK_HOPS: usize = 40;
+
+/// Windows hidden and system attribute bits, the ones a save keeps.
+#[cfg(windows)]
+const KEPT_ATTRS: u32 = 0x2 | 0x4;
+
+fn parent_dir(p: &Path) -> &Path {
+    p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Follow `path` through symbolic links to the file that really holds the
+/// bytes (a missing end of the chain is fine: it gets created). Not
+/// `canonicalize`: on Windows that adds a `\\?\` prefix.
+fn resolve_links(path: &Path) -> Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    let mut hops = 0;
+    while std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        if hops == MAX_LINK_HOPS {
+            bail!(
+                "{} is a symbolic link that loops or has more than {MAX_LINK_HOPS} links; save to another path. The original is unchanged.",
+                path.display()
+            );
+        }
+        hops += 1;
+        let to = std::fs::read_link(&cur).with_context(|| format!("can't follow the link {}", cur.display()))?;
+        // A relative target is relative to the folder holding the link.
+        cur = parent_dir(&cur).join(to);
+    }
+    Ok(cur)
+}
+
 /// Write `bytes` to `dest` atomically: temp file in the same folder, flush,
 /// then rename over `dest`.
+///
+/// The save keeps what a plain overwrite would: if `dest` is a symbolic link
+/// the link stays and its target is replaced; the original's permissions are
+/// kept (Unix mode bits; on Windows the read-only, hidden and system flags).
+/// A read-only original is refused rather than overwritten. Owner, ACLs and
+/// extended attributes are not carried over.
 pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let target = resolve_links(dest)?;
+    let dir = parent_dir(&target);
+    let existing = std::fs::metadata(&target).ok().filter(|m| m.is_file());
+    if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        bail!(
+            "{} is read-only; clear it or save to another path. The original is unchanged.",
+            dest.display()
+        );
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // `tempfile`'s own `persist` resets a file's attributes, so the temp
+        // file is created with them and moved with `fs::rename` instead.
+        if let Some(m) = &existing {
+            opts.attributes(m.file_attributes() & KEPT_ATTRS);
+        }
+    }
     let mut tmp = tempfile::Builder::new()
         .prefix(".filecrew-")
         .suffix(".tmp")
-        .tempfile_in(dir)
+        .make_in(dir, |p| opts.open(p))
         .with_context(|| format!("can't create a temp file in {}", dir.display()))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| {
+    // On Windows the only permission bit is read-only (refused above) and
+    // hidden/system were set at creation; writing all attribute bits back
+    // can fail on cloud-synced files, so this is Unix only.
+    #[cfg(unix)]
+    if let Some(m) = &existing {
+        tmp.as_file().set_permissions(m.permissions())?;
+    }
+    // Dropping the `TempPath` removes the temp file if the rename fails.
+    let tmp = tmp.into_temp_path();
+    std::fs::rename(&tmp, &target).map_err(|e| {
         anyhow::anyhow!(
-            "can't replace {} ({}); is it open in another app? The original is unchanged.",
-            dest.display(),
-            e.error
+            "can't replace {} ({e}); is it open in another app? The original is unchanged.",
+            dest.display()
         )
     })?;
     Ok(())

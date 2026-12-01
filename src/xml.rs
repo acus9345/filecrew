@@ -61,26 +61,30 @@ pub struct Doc<'a> {
 
 impl<'a> Doc<'a> {
     pub fn parse(src: &'a [u8]) -> Result<Doc<'a>> {
-        let mut reader = Reader::from_reader(src);
+        // The reader drops a UTF-8 BOM without counting it in
+        // `buffer_position`, which would shift every span left by 3 bytes. So
+        // strip it here and add its length back to each position.
+        let bom = if src.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+        let mut reader = Reader::from_reader(&src[bom..]);
         reader.config_mut().trim_text(false);
         reader.config_mut().check_end_names = true;
         let mut nodes: Vec<Node> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         let mut root = None;
         loop {
-            let pos = reader.buffer_position() as usize;
+            let pos = bom + reader.buffer_position() as usize;
             let ev = reader
                 .read_event()
                 .with_context(|| format!("XML error near byte {pos}"))?;
             match ev {
                 Event::Start(e) => {
                     let id = push(&mut nodes, &mut stack, &mut root, &e, pos, false)?;
-                    nodes[id].open_end = reader.buffer_position() as usize;
+                    nodes[id].open_end = bom + reader.buffer_position() as usize;
                     stack.push(id);
                 }
                 Event::Empty(e) => {
                     let id = push(&mut nodes, &mut stack, &mut root, &e, pos, true)?;
-                    let end = reader.buffer_position() as usize;
+                    let end = bom + reader.buffer_position() as usize;
                     let n = &mut nodes[id];
                     n.open_end = end;
                     n.close_start = end;
@@ -89,7 +93,7 @@ impl<'a> Doc<'a> {
                 Event::End(_) => {
                     let id = stack.pop().context("unbalanced XML")?;
                     nodes[id].close_start = pos;
-                    nodes[id].end = reader.buffer_position() as usize;
+                    nodes[id].end = bom + reader.buffer_position() as usize;
                 }
                 Event::Eof => break,
                 _ => {}
@@ -188,15 +192,16 @@ fn push(
     pos: usize,
     empty: bool,
 ) -> Result<usize> {
-    let name = String::from_utf8(e.name().as_ref().to_vec())?;
+    let name = e.name().as_ref().to_string();
     let mut attrs = Vec::new();
     for a in e.attributes().with_checks(false) {
         let a = a?;
-        let k = String::from_utf8(a.key.as_ref().to_vec())?;
-        let v = a
-            .unescape_value()
+        let k = a.key.as_ref().to_string();
+        // Entities only. `Attribute::normalized_value` would also turn tab,
+        // CR and LF into spaces, which the old `unescape_value` did not.
+        let v = quick_xml::escape::unescape(&a.value)
             .map(|c| c.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+            .unwrap_or_else(|_| a.value.clone().into_owned());
         attrs.push((k, v));
     }
     let id = nodes.len();
@@ -302,6 +307,113 @@ mod tests {
         assert!(d.node(c).empty);
         let p = d.insert_into(c, None, "x".into(), 0);
         assert_eq!(apply(src, vec![p]).unwrap(), br#"<?xml version="1.0"?><a x="1"><b>t &amp; u</b><c>x</c></a>"#);
+    }
+
+    /// Every node's recorded spans must point at the right bytes of `src`.
+    fn assert_spans(src: &[u8]) {
+        let d = Doc::parse(src).unwrap();
+        for (i, n) in d.nodes.iter().enumerate() {
+            let what = format!("node {i} <{}>", n.name);
+            assert!(src[n.start..n.open_end].starts_with(format!("<{}", n.name).as_bytes()), "{what} open tag");
+            assert_eq!(src[n.open_end - 1], b'>', "{what} open_end");
+            assert_eq!(src[n.end - 1], b'>', "{what} end");
+            if n.empty {
+                assert!(src[n.start..n.end].ends_with(b"/>"), "{what} self-closing");
+                assert_eq!((n.open_end, n.close_start), (n.end, n.end), "{what} empty spans");
+            } else {
+                assert_eq!(&src[n.close_start..n.end], format!("</{}>", n.name).as_bytes(), "{what} close tag");
+            }
+        }
+    }
+
+    #[test]
+    fn spans_with_utf8_bom() {
+        let mut src = vec![0xEF, 0xBB, 0xBF];
+        src.extend_from_slice(b"<?xml version=\"1.0\"?>\n<a><b>x</b><c/></a>");
+        assert_spans(&src);
+        let d = Doc::parse(&src).unwrap();
+        let a = d.node(d.root);
+        assert_eq!(&src[a.start..a.end], b"<a><b>x</b><c/></a>");
+        let b = d.child(d.root, "b").unwrap();
+        assert_eq!(&src[d.node(b).start..d.node(b).end], b"<b>x</b>");
+        // A splice lands on the right bytes and keeps the BOM.
+        let p = Patch::replace(d.node(b), "<b>y</b>".into(), 0);
+        let mut want = vec![0xEF, 0xBB, 0xBF];
+        want.extend_from_slice(b"<?xml version=\"1.0\"?>\n<a><b>y</b><c/></a>");
+        assert_eq!(apply(&src, vec![p]).unwrap(), want);
+    }
+
+    #[test]
+    fn spans_with_crlf() {
+        let src = b"<?xml version=\"1.0\"?>\r\n<a>\r\n  <b x=\"1\">t\r\nu</b>\r\n  <c/>\r\n</a>\r\n";
+        assert_spans(src);
+        let d = Doc::parse(src).unwrap();
+        let b = d.child(d.root, "b").unwrap();
+        assert_eq!(&src[d.node(b).start..d.node(b).end], b"<b x=\"1\">t\r\nu</b>");
+        // Text content is read as written, CRLF included.
+        assert_eq!(d.text(b), "t\r\nu");
+        let c = d.child(d.root, "c").unwrap();
+        let p = d.insert_into(c, None, "z".into(), 0);
+        assert_eq!(
+            apply(src, vec![p]).unwrap(),
+            b"<?xml version=\"1.0\"?>\r\n<a>\r\n  <b x=\"1\">t\r\nu</b>\r\n  <c>z</c>\r\n</a>\r\n"
+        );
+    }
+
+    #[test]
+    fn attribute_entities_are_unescaped() {
+        let src = br#"<a n="Q&amp;A" m="&lt;&quot;&apos;&#65;&#x42;&gt;"><b k="&amp;amp;"/></a>"#;
+        assert_spans(src);
+        let d = Doc::parse(src).unwrap();
+        let a = d.node(d.root);
+        assert_eq!(a.attr("n"), Some("Q&A"));
+        assert_eq!(a.attr("m"), Some("<\"'AB>"));
+        assert_eq!(&src[a.start..a.open_end], br#"<a n="Q&amp;A" m="&lt;&quot;&apos;&#65;&#x42;&gt;">"#);
+        // Entities are not unescaped twice.
+        let b = d.node(d.child(d.root, "b").unwrap());
+        assert_eq!(b.attr("k"), Some("&amp;"));
+        assert_eq!(&src[b.start..b.end], br#"<b k="&amp;amp;"/>"#);
+    }
+
+    #[test]
+    fn attribute_whitespace_is_not_normalized() {
+        // Tab, CR and LF inside an attribute value are read as written (XML
+        // attribute-value normalization would turn them into spaces).
+        let src = b"<a n=\"x\ty\" m=\"p\nq\" k=\"r\r\ns\" e=\"&#9;&#10;&#13;\"><b/></a>";
+        assert_spans(src);
+        let d = Doc::parse(src).unwrap();
+        let a = d.node(d.root);
+        assert_eq!(a.attr("n"), Some("x\ty"));
+        assert_eq!(a.attr("m"), Some("p\nq"));
+        assert_eq!(a.attr("k"), Some("r\r\ns"));
+        assert_eq!(a.attr("e"), Some("\t\n\r"));
+        assert_eq!(&src[a.start..a.open_end], &src[..src.len() - b"<b/></a>".len()]);
+    }
+
+    #[test]
+    fn escape_helpers() {
+        assert_eq!(esc_text("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d\"e'f");
+        assert_eq!(esc_attr("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+        assert_eq!(esc_text("plain"), "plain");
+        // quick-xml 0.42 writes CR as a character reference, because a literal
+        // CR would be read back as LF by any XML parser.
+        assert_eq!(esc_text("a\rb"), "a&#13;b");
+        assert_eq!(esc_attr("a\rb"), "a&#13;b");
+        // Round trip through the parser.
+        let src = format!("<a v=\"{}\"><t>{}</t></a>", esc_attr("x&\"y"), esc_text("1 < 2 & 3")).into_bytes();
+        let d = Doc::parse(&src).unwrap();
+        assert_eq!(d.node(d.root).attr("v"), Some("x&\"y"));
+        let t = d.child(d.root, "t").unwrap();
+        assert_eq!(d.text(t), "1 < 2 & 3");
+    }
+
+    #[test]
+    fn malformed_xml_is_an_error() {
+        assert!(Doc::parse(b"<a><b></a></b>").is_err());
+        assert!(Doc::parse(b"<a><b>").is_err());
+        assert!(Doc::parse(b"   ").is_err());
+        // quick-xml 0.42 validates UTF-8 while reading.
+        assert!(Doc::parse(&[&b"<a>"[..], &[0xFF], &b"</a>"[..]].concat()).is_err());
     }
 
     #[test]

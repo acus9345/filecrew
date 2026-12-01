@@ -27,6 +27,7 @@ saved report.docx
 - In the part that changes, only the target element's bytes change. The rest of the XML isn't re-serialized.
 - Text edits keep run formatting. `sub p3 '12%' '14%'` rewrites only the changed characters, so a bold number stays bold.
 - Saves are atomic: the new file is checked, written to a temp file next to the original, then renamed over it. If any op in a batch fails, nothing is written.
+- Saving keeps symlinks (the link stays; its target is updated), file permissions and, on Windows, hidden and system attributes. Read-only files are refused and left unchanged.
 
 Tests edit files saved by real Word and Excel, reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs)). `cargo test -- --ignored` also opens the results in Word and Excel and fails if either one has to repair them.
 
@@ -78,11 +79,12 @@ New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When
 
 ## Not supported yet
 
-filecrew refuses these with a message rather than risk the file:
+filecrew refuses most of these with a message rather than risk the file:
 
 - docx: headers, footers, footnotes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a comment anchor or ends a section.
 - xlsx: table header cells, cells inside a merged range other than its top-left cell, array formulas, and the cell holding a shared formula (other cells of a filled-down formula are fine); inserting rows or columns.
 - Password-protected files, `.doc`/`.xls`, `.docm`/`.xlsm` and templates.
+- Hardlinked files: a save writes a new file, so other hard links keep the old content.
 
 ## License
 

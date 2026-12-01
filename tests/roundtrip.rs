@@ -32,7 +32,7 @@ fn entries(bytes: &[u8]) -> Vec<Entry> {
             let mut f = z.by_index_raw(i).unwrap();
             let mut raw = Vec::new();
             f.read_to_end(&mut raw).unwrap();
-            (f.name().to_string(), raw)
+            (f.name().unwrap().to_string(), raw)
         };
         let mut data = Vec::new();
         z.by_index(i).unwrap().read_to_end(&mut data).unwrap();
@@ -212,6 +212,43 @@ fn docx_sub_everywhere() {
     let e = edit(DOCX, "sub * 'North' 'Northeast'");
     e.assert_untouched_raw();
     assert!(e.reply.contains("~ p3 ") && e.reply.contains("~ t1.r2.c1 \"Northeast\""), "{}", e.reply);
+}
+
+#[test]
+fn docx_stacked_subs_report_the_paragraph_once() {
+    let e = edit(DOCX, "sub p3 'grew' 'rose'; sub p3 'North' 'NE'");
+    e.assert_untouched_raw();
+    e.assert_confined("word/document.xml", "p");
+    assert_eq!(e.reply, "~ p3 \"Revenue rose 12% in Q3, led by NE.\"\nsaved report.docx");
+    assert!(e.see_after.contains(&"p3 \"Revenue rose 12% in Q3, led by NE.\"".to_string()));
+}
+
+#[test]
+fn docx_stacked_lines_keep_the_first_position_and_label() {
+    // p3 is touched by two ops with p2's replace in between: one line, at
+    // the first op's position.
+    let e = edit(DOCX, "sub p3 'grew' 'rose'; replace p2 'Results'; sub p3 'North' 'NE'");
+    assert_eq!(
+        e.reply,
+        "~ p3 \"Revenue rose 12% in Q3, led by NE.\"\n~ p2 \"Results\"\nsaved report.docx"
+    );
+    // After an insert the paragraph is p4, but its line keeps the ref the
+    // first op used, and the later `sub p3` folds into it.
+    let e = edit(DOCX, "insert before p2 'zz'; sub * 'North' 'NE'; sub p3 'grew' 'rose'");
+    assert_eq!(
+        e.reply,
+        "+ p2 \"zz\"\n~ p3 \"Revenue rose 12% in Q3, led by NE.\"\n~ t1.r2.c1 \"NE\"\n· refs after p2 shifted\nsaved report.docx"
+    );
+}
+
+#[test]
+fn docx_a_line_without_a_net_edit_keeps_its_own_text() {
+    let (_dir, path) = tmp_copy(DOCX);
+    let r = filecrew::run_do(&path, "sub p3 'grew' 'grew'; replace p2 'Results'", &DoOpts { dry: true, out: None }).unwrap();
+    assert_eq!(
+        r,
+        "~ p3 \"Revenue grew 12% in Q3, led by North.\"\n~ p2 \"Results\"\ndry run: nothing saved"
+    );
 }
 
 #[test]

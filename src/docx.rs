@@ -9,7 +9,7 @@ use crate::script::Op;
 use crate::xml::{Doc, Patch, esc_attr, esc_text};
 use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Block {
@@ -251,6 +251,22 @@ impl<'a> Word<'a> {
                 }
             }
         }
+    }
+
+    /// The innermost paragraph whose bytes contain offset `at`.
+    fn para_at(&self, at: usize) -> Option<usize> {
+        // Nodes are in document order, so the last one starting at or before
+        // `at` is the deepest candidate; every paragraph that contains `at`
+        // is it or one of its ancestors.
+        let mut cur = Some(self.doc.nodes.partition_point(|n| n.start <= at).checked_sub(1)?);
+        while let Some(n) = cur {
+            let node = self.doc.node(n);
+            if self.is(n, "p") && at < node.end {
+                return Some(n);
+            }
+            cur = node.parent;
+        }
+        None
     }
 
     fn text_of(&self, p: usize) -> String {
@@ -842,6 +858,10 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     let mut lines: Vec<String> = Vec::new();
     // (line index, patch index, quoted text) for inserts, whose ref is known only after applying.
     let mut inserted: Vec<(usize, usize, String)> = Vec::new();
+    // (line index, first patch index, ref) for replace/set/sub lines. Ops can
+    // stack on one paragraph, so these lines are rewritten after applying to
+    // show the paragraph's final text, once per paragraph.
+    let mut texted: Vec<(usize, usize, String)> = Vec::new();
     // Earliest body block an insert/delete touched: (block index, its ref).
     let mut shifted: Option<(usize, String)> = None;
     let mut styles: Option<Vec<(String, String)>> = None;
@@ -861,8 +881,14 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                 let t = word.resolve(&op.args[0].text).with_context(ctx)?;
                 let label = word.label(&t);
                 let text = &op.args[1].text;
-                match t {
-                    Target::P { node, .. } => patches.extend(word.replace_para(node, text, i).with_context(ctx)?),
+                // Index of the first patch that edits the paragraph itself.
+                let first_patch = match t {
+                    Target::P { node, .. } => {
+                        let ps = word.replace_para(node, text, i).with_context(ctx)?;
+                        let first_patch = (!ps.is_empty()).then_some(patches.len());
+                        patches.extend(ps);
+                        first_patch
+                    }
                     Target::Cell { node } => {
                         let blocks = word.blocks_in(node);
                         let first = blocks
@@ -870,13 +896,19 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                             .find_map(|b| if let Block::P(p) = b { Some(*p) } else { None })
                             .with_context(|| format!("{label} has no paragraph"))
                             .with_context(ctx)?;
-                        patches.extend(word.replace_para(first, text, i).with_context(ctx)?);
+                        let ps = word.replace_para(first, text, i).with_context(ctx)?;
+                        let first_patch = (!ps.is_empty()).then_some(patches.len());
+                        patches.extend(ps);
                         for b in blocks.iter().filter(|b| b.node() != first) {
                             patches.push(Patch::remove(word.doc.node(b.node()), i));
                         }
+                        first_patch
                     }
                     Target::Tbl { .. } => bail!("{}: set a cell instead, e.g. {label}.r1.c1", ctx()),
                     Target::Img { .. } => bail!("{}: images are read-only for now", ctx()),
+                };
+                if let Some(pi) = first_patch {
+                    texted.push((lines.len(), pi, label.clone()));
                 }
                 lines.push(format!("~ {label} {}", q(text, 60)));
             }
@@ -908,8 +940,12 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                     let (n, ps, new_text) = word.sub_para(p, old, new, i);
                     if n > 0 {
                         total += n;
+                        let label = word.label_of(p).unwrap_or("?");
+                        if !ps.is_empty() {
+                            texted.push((lines.len(), patches.len(), label.to_string()));
+                        }
                         patches.extend(ps);
-                        lines.push(format!("~ {} {}", word.label_of(p).unwrap_or("?"), q(&new_text, 60)));
+                        lines.push(format!("~ {label} {}", q(&new_text, 60)));
                     }
                 }
                 if total == 0 {
@@ -984,6 +1020,25 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     for (line, pi, text) in inserted {
         let r = after.doc.node_at(at[pi]).and_then(|id| after.label_of(id)).unwrap_or("?");
         lines[line] = format!("+ {r} {text}");
+    }
+    // Show each edited paragraph once, with its final text, under the ref the
+    // first op used. A line whose edit left no trace keeps its own text.
+    let mut shown = HashSet::new();
+    let mut repeats = HashSet::new();
+    for (line, pi, label) in texted {
+        let Some(p) = after.para_at(at[pi]) else { continue };
+        if shown.insert(p) {
+            lines[line] = format!("~ {label} {}", q(&after.text_of(p), 60));
+        } else {
+            repeats.insert(line);
+        }
+    }
+    if !repeats.is_empty() {
+        let mut idx = 0;
+        lines.retain(|_| {
+            idx += 1;
+            !repeats.contains(&(idx - 1))
+        });
     }
     if let Some((_, label)) = shifted {
         lines.push(format!("· refs after {label} shifted"));
