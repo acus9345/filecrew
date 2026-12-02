@@ -999,7 +999,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
         let wb_bytes = pkg.read(&book.wb_part)?;
         if let Some(new) = full_calc_on_load(&wb_bytes)? {
             out.replaced.insert(book.wb_part.clone(), new);
-            lines.push("· formulas recalc on open".into());
+            lines.push("· formulas recalculate on open".into());
         }
     }
     if dropped_formula {

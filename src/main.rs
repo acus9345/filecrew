@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// See and edit .docx/.xlsx files by ref, keeping the original intact.
+/// See and edit Word, Excel, PowerPoint, OpenDocument and PDF form files by ref, keeping the original intact.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -14,10 +14,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print a compact tree with refs (p3, t1.r2.c3, s1.B3).
+    /// Print a compact tree with refs (p3, t1.r2.c3, s1.B3, sl2.sh3, f1).
     See {
         file: PathBuf,
-        /// Zoom in on one ref: p12, t2, t2.r3.c2, img1, s1, s1.A1:D20, s1.B3.
+        /// Zoom in on one ref: p12, t2, t2.r3.c2, img1, s1, s1.A1:D20, s1.B3, sl2, sl2.notes, f1.
         r#ref: Option<String>,
         /// Max characters to print.
         #[arg(long, default_value_t = filecrew::DEFAULT_BUDGET)]

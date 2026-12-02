@@ -7,8 +7,8 @@ license = "MIT"
 authors = ["acus9345"]
 repository = "https://github.com/acus9345/filecrew"
 readme = "README.md"
-description = "Edit .docx and .xlsx files from AI agents by ref, keeping every untouched byte of the original."
-keywords = ["docx", "xlsx", "ooxml", "mcp", "cli"]
+description = "Edit Word, Excel, PowerPoint, OpenDocument and PDF form files from AI agents by ref, keeping every untouched byte of the original."
+keywords = ["ooxml", "opendocument", "pdf", "mcp", "cli"]
 categories = ["command-line-utilities", "parsing"]
 
 [dependencies]

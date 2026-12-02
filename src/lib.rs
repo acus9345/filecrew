@@ -6,7 +6,12 @@
 
 pub mod docx;
 pub mod mcp;
+pub mod odf;
+pub mod ods;
+pub mod odt;
+pub mod pdf;
 pub mod pkg;
+pub mod pptx;
 pub mod script;
 pub mod xlsx;
 pub mod xml;
@@ -16,35 +21,99 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BUDGET: usize = 4000;
 
+/// A file type filecrew knows about. Knowing a format is not the same as
+/// supporting it: `detect` only accepts the ones listed in [`SUPPORTED`], so
+/// a format with a stub module stays refused until it is added there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Docx,
     Xlsx,
+    Pptx,
+    Odt,
+    Ods,
+    Pdf,
+}
+
+impl Format {
+    pub const ALL: [Format; 6] = [Format::Docx, Format::Xlsx, Format::Pptx, Format::Odt, Format::Ods, Format::Pdf];
+
+    /// The file extension, lower case, no dot. It is also the key in [`SUPPORTED`].
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Docx => "docx",
+            Format::Xlsx => "xlsx",
+            Format::Pptx => "pptx",
+            Format::Odt => "odt",
+            Format::Ods => "ods",
+            Format::Pdf => "pdf",
+        }
+    }
+
+    /// The format for an extension (no dot, any case), supported or not.
+    pub fn from_ext(ext: &str) -> Option<Format> {
+        Format::ALL.into_iter().find(|f| f.ext().eq_ignore_ascii_case(ext))
+    }
+
+    /// True once the format is listed in [`SUPPORTED`].
+    pub fn is_supported(self) -> bool {
+        SUPPORTED.iter().any(|(e, _)| *e == self.ext())
+    }
 }
 
 /// Formats filecrew edits today. A format is listed only once it has
-/// round-trip tests (see `tests/roundtrip.rs`).
+/// round-trip tests (see `tests/roundtrip.rs`). Adding a line here is what
+/// turns a format on: `detect`, the error messages and `filecrew formats`
+/// all follow this list.
 pub const SUPPORTED: &[(&str, &str)] = &[
     ("docx", "Word documents: paragraphs, tables, images (read), text edits"),
     ("xlsx", "Excel workbooks: sheets, cells, formulas, tables (read), cell edits"),
+    ("pptx", "PowerPoint decks: slides, shapes, tables, speaker notes, text edits"),
+    ("odt", "OpenDocument text: paragraphs, tables, images (read), text edits"),
+    ("ods", "OpenDocument spreadsheets: sheets, cells, formulas, cell edits"),
+    ("pdf", "PDF forms: fields (read), fill text, check boxes, radios and choices"),
 ];
 
+/// `.docx, .xlsx`
+fn supported_list() -> String {
+    SUPPORTED.iter().map(|(e, _)| format!(".{e}")).collect::<Vec<_>>().join(", ")
+}
+
+/// `.docx and .xlsx`, or `.docx, .xlsx and .pptx`.
+fn supported_and() -> String {
+    let all: Vec<String> = SUPPORTED.iter().map(|(e, _)| format!(".{e}")).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => all.join(""),
+    }
+}
+
+/// The error for a format that is planned but not switched on. The stub
+/// modules return it too, so it reads the same wherever it comes from.
+pub(crate) fn planned_error(ext: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        ".{ext} is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {}",
+        supported_list()
+    )
+}
+
+/// The format of `path` by extension, or an error if filecrew can't edit it
+/// (yet). Every entry point calls this first, before opening the file.
 pub fn detect(path: &Path) -> Result<Format> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if let Some(fmt) = Format::from_ext(&ext) {
+        return if fmt.is_supported() { Ok(fmt) } else { Err(planned_error(&ext)) };
+    }
     match ext.as_str() {
-        "docx" => Ok(Format::Docx),
-        "xlsx" => Ok(Format::Xlsx),
-        "pptx" | "pdf" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key" => bail!(
-            ".{ext} is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: .docx, .xlsx"
+        "odp" | "pages" | "numbers" | "key" => Err(planned_error(&ext)),
+        "docm" | "xlsm" | "pptm" | "dotx" | "xltx" => bail!(
+            ".{ext} is not supported yet (only {} have round-trip tests)",
+            supported_and()
         ),
-        "docm" | "xlsm" | "dotx" | "xltx" => bail!(
-            ".{ext} is not supported yet (only .docx and .xlsx have round-trip tests)"
-        ),
-        _ => bail!("unsupported file type '.{ext}'. Supported: .docx, .xlsx"),
+        _ => bail!("unsupported file type '.{ext}'. Supported: {}", supported_list()),
     }
 }
 
@@ -60,13 +129,26 @@ impl Default for SeeOpts {
     }
 }
 
+/// Print a compact tree of the file. ZIP-based formats (docx, xlsx, pptx,
+/// odt, ods) are opened as a [`pkg::Package`] and read by their module's
+/// `see(&Package, name, opts)`; PDF is not a package, so it gets the raw
+/// bytes: `pdf::see(&[u8], name, opts)`.
 pub fn see(path: &Path, opts: &SeeOpts) -> Result<String> {
-    let fmt = detect(path)?;
-    let pkg = pkg::Package::open(path)?;
+    see_as(detect(path)?, path, opts)
+}
+
+/// `see` for an already-detected format (tests call it with formats that
+/// `detect` still refuses, to check the dispatch).
+fn see_as(fmt: Format, path: &Path, opts: &SeeOpts) -> Result<String> {
     let name = display_name(path);
+    let open = || pkg::Package::open(path);
     match fmt {
-        Format::Docx => docx::see(&pkg, &name, opts),
-        Format::Xlsx => xlsx::see(&pkg, &name, opts),
+        Format::Docx => docx::see(&open()?, &name, opts),
+        Format::Xlsx => xlsx::see(&open()?, &name, opts),
+        Format::Pptx => pptx::see(&open()?, &name, opts),
+        Format::Odt => odt::see(&open()?, &name, opts),
+        Format::Ods => ods::see(&open()?, &name, opts),
+        Format::Pdf => pdf::see(&pkg::read_file(path)?, &name, opts),
     }
 }
 
@@ -75,18 +157,35 @@ pub struct DoOpts {
     pub out: Option<PathBuf>,
 }
 
-/// Result of planning a batch: reply lines plus the package changes.
+/// Result of planning a batch on a ZIP-based format: reply lines plus the
+/// package changes.
 pub struct Plan {
     pub lines: Vec<String>,
     pub changes: pkg::Changes,
 }
 
+/// Plan a batch on a ZIP-based format (docx, xlsx, pptx, odt, ods) through
+/// that module's `plan(&Package, &[Op]) -> Result<Plan>`. Nothing is written.
+/// PDF is not a package: it is planned by `pdf::plan` on the raw bytes, which
+/// `run_do` calls itself, so passing `Format::Pdf` here is an error.
 pub fn plan(pkg: &pkg::Package, fmt: Format, script: &str) -> Result<Plan> {
     let ops = script::parse(script)?;
     match fmt {
         Format::Docx => docx::plan(pkg, &ops),
         Format::Xlsx => xlsx::plan(pkg, &ops),
+        Format::Pptx => pptx::plan(pkg, &ops),
+        Format::Odt => odt::plan(pkg, &ops),
+        Format::Ods => ods::plan(pkg, &ops),
+        Format::Pdf => bail!("internal error: a PDF is not a package; use pdf::plan on its bytes"),
     }
+}
+
+/// What a planned batch would write. A package is rebuilt only when it is
+/// really saved, so a dry run never pays for (or fails on) the rebuild.
+enum Pending {
+    Nothing,
+    Package(pkg::Package, pkg::Changes),
+    Bytes(Vec<u8>),
 }
 
 pub fn run_do(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
@@ -96,19 +195,44 @@ pub fn run_do(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
             bail!("--out must have the same file type as the input");
         }
     }
-    let pkg = pkg::Package::open(path)?;
-    let plan = plan(&pkg, fmt, script)?;
-    let mut reply = plan.lines.join("\n");
+    do_as(fmt, path, script, opts)
+}
+
+/// `run_do` for an already-detected format (see [`see_as`]).
+fn do_as(fmt: Format, path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
+    let (lines, pending) = match fmt {
+        Format::Pdf => {
+            let bytes = pkg::read_file(path)?;
+            let ops = script::parse(script)?;
+            let (lines, new) = pdf::plan(&bytes, &ops)?;
+            (lines, new.map_or(Pending::Nothing, Pending::Bytes))
+        }
+        _ => {
+            let pkg = pkg::Package::open(path)?;
+            let plan = plan(&pkg, fmt, script)?;
+            let pending =
+                if plan.changes.is_empty() { Pending::Nothing } else { Pending::Package(pkg, plan.changes) };
+            (plan.lines, pending)
+        }
+    };
+    let mut reply = lines.join("\n");
     if !reply.is_empty() {
         reply.push('\n');
     }
     let dest = opts.out.clone().unwrap_or_else(|| path.to_path_buf());
-    if plan.changes.is_empty() {
-        reply.push_str("no changes; file not written");
-    } else if opts.dry {
-        reply.push_str("dry run: nothing saved");
-    } else {
-        let bytes = pkg.rebuild(&plan.changes)?;
+    let bytes = match pending {
+        Pending::Nothing => {
+            reply.push_str("no changes; file not written");
+            None
+        }
+        _ if opts.dry => {
+            reply.push_str("dry run: nothing saved");
+            None
+        }
+        Pending::Package(pkg, changes) => Some(pkg.rebuild(&changes)?),
+        Pending::Bytes(bytes) => Some(bytes),
+    };
+    if let Some(bytes) = bytes {
         pkg::atomic_write(&dest, &bytes)?;
         reply.push_str(&format!("saved {}", display_name(&dest)));
     }
@@ -234,5 +358,84 @@ impl Lines {
             self.out.pop();
         }
         self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_supported_entry_is_a_known_format() {
+        for (ext, _) in SUPPORTED {
+            assert!(Format::from_ext(ext).is_some(), ".{ext} is in SUPPORTED but is not a Format");
+        }
+    }
+
+    #[test]
+    fn detect_accepts_exactly_what_supported_lists() {
+        for fmt in Format::ALL {
+            let path = PathBuf::from(format!("file.{}", fmt.ext().to_ascii_uppercase()));
+            let listed = SUPPORTED.iter().any(|(e, _)| *e == fmt.ext());
+            match detect(&path) {
+                Ok(got) => assert!(listed && got == fmt, "{fmt:?} accepted but not listed"),
+                Err(e) => {
+                    assert!(!listed, "{fmt:?} is listed but refused: {e}");
+                    assert!(e.to_string().contains("planned but not supported yet"), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refusals_name_what_is_supported() {
+        let list = supported_list();
+        for (name, want) in [
+            ("deck.key", format!(".key is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
+            ("a.odp", format!(".odp is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
+            ("a.docm", format!(".docm is not supported yet (only {} have round-trip tests)", supported_and())),
+            ("a.pptm", format!(".pptm is not supported yet (only {} have round-trip tests)", supported_and())),
+            ("a.txt", format!("unsupported file type '.txt'. Supported: {list}")),
+            ("noext", format!("unsupported file type '.'. Supported: {list}")),
+        ] {
+            assert_eq!(detect(Path::new(name)).unwrap_err().to_string(), want);
+        }
+    }
+
+    #[test]
+    fn supported_text_reads_naturally() {
+        assert!(supported_list().starts_with(".docx, .xlsx"));
+        assert!(supported_and().starts_with(".docx"));
+        assert!(supported_and().contains(" and "));
+    }
+
+    /// Formats not yet switched on still reach their stub (ZIP formats through
+    /// `Package`, PDF through raw bytes), and the stub refuses the same way
+    /// `detect` does. A format that has been switched on is skipped.
+    #[test]
+    fn dispatch_reaches_each_new_format() {
+        let dir = tempfile::tempdir().unwrap();
+        // Any valid package will do for the ZIP formats; PDF must not need one.
+        let zip = dir.path().join("pkg.zip");
+        std::fs::copy("tests/fixtures/report.docx", &zip).unwrap();
+        let raw = dir.path().join("raw.bin");
+        std::fs::write(&raw, b"%PDF-1.4 not a zip").unwrap();
+        let opts = DoOpts { dry: true, out: None };
+        for fmt in [Format::Pptx, Format::Odt, Format::Ods, Format::Pdf] {
+            if fmt.is_supported() {
+                continue;
+            }
+            let path = if fmt == Format::Pdf { &raw } else { &zip };
+            let want = planned_error(fmt.ext()).to_string();
+            assert_eq!(see_as(fmt, path, &SeeOpts::default()).unwrap_err().to_string(), want);
+            assert_eq!(do_as(fmt, path, "set a b", &opts).unwrap_err().to_string(), want);
+        }
+    }
+
+    #[test]
+    fn a_pdf_is_never_planned_as_a_package() {
+        let pkg = pkg::Package::open(Path::new("tests/fixtures/report.docx")).unwrap();
+        let e = plan(&pkg, Format::Pdf, "set a b").err().expect("a PDF must not plan as a package");
+        assert!(e.to_string().contains("not a package"), "{e}");
     }
 }

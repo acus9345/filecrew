@@ -1,10 +1,10 @@
-# Opens files in real Word/Excel (COM, invisible) and prints what Office reads.
+# Opens files in real Word/Excel/PowerPoint (COM, invisible) and prints what Office reads.
 # Fails if Office can't open a file or opens it in repair mode.
-#   pwsh tests/office-check.ps1 a.docx b.xlsx
+#   pwsh tests/office-check.ps1 a.docx b.xlsx c.pptx
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Files)
 $ErrorActionPreference = 'Stop'
 $fail = 0
-$word = $null; $xl = $null
+$word = $null; $xl = $null; $ppt = $null
 try {
     foreach ($f in $Files) {
         $p = (Resolve-Path $f).Path
@@ -37,11 +37,45 @@ try {
                 }
                 $wb.Close($false)
             } catch { Write-Output "FAIL $f $($_.Exception.Message)"; $fail++ }
+        } elseif ($p -like '*.pptx') {
+            if (-not $ppt) { $ppt = New-Object -ComObject PowerPoint.Application }
+            try {
+                # Open(FileName, ReadOnly, Untitled, WithWindow); msoTrue = -1, msoFalse = 0.
+                # PowerPoint throws on content it can't read, so a damaged file lands in the catch.
+                $pres = $ppt.Presentations.Open($p, -1, 0, 0)
+                Write-Output "OK $f slides=$($pres.Slides.Count)"
+                foreach ($s in $pres.Slides) {
+                    Write-Output ("  sl{0} hidden={1}" -f $s.SlideIndex, ($s.SlideShowTransition.Hidden -ne 0))
+                    foreach ($sh in $s.Shapes) {
+                        if ($sh.HasTable) {
+                            for ($r = 1; $r -le $sh.Table.Rows.Count; $r++) {
+                                $cells = @(); for ($c = 1; $c -le $sh.Table.Columns.Count; $c++) { $cells += ($sh.Table.Cell($r, $c).Shape.TextFrame.TextRange.Text -replace "[\r\v]", ' / ') }
+                                Write-Output ("    [{0}] r{1} {2}" -f $sh.Name, $r, ($cells -join '|'))
+                            }
+                        } elseif ($sh.Type -eq 6) {   # msoGroup
+                            foreach ($g in $sh.GroupItems) {
+                                if ($g.HasTextFrame -and $g.TextFrame.HasText) { Write-Output ("    [{0}/{1}] {2}" -f $sh.Name, $g.Name, ($g.TextFrame.TextRange.Text -replace "[\r\v]", ' / ')) }
+                            }
+                        } elseif ($sh.HasTextFrame -and $sh.TextFrame.HasText) {
+                            Write-Output ("    [{0}] {1}" -f $sh.Name, ($sh.TextFrame.TextRange.Text -replace "[\r\v]", ' / '))
+                        }
+                    }
+                    if ($s.HasNotesPage) {
+                        foreach ($ns in $s.NotesPage.Shapes) {
+                            if ($ns.Type -eq 14 -and $ns.PlaceholderFormat.Type -eq 2 -and $ns.TextFrame.HasText) {   # body placeholder
+                                Write-Output ("    [notes] {0}" -f ($ns.TextFrame.TextRange.Text -replace "[\r\v]", ' / '))
+                            }
+                        }
+                    }
+                }
+                $pres.Close()
+            } catch { Write-Output "FAIL $f $($_.Exception.Message)"; $fail++ }
         }
     }
 } finally {
     if ($word) { $word.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word) }
     if ($xl) { $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) }
+    if ($ppt) { $ppt.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) }
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
 }
 exit $fail

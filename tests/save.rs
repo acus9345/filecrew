@@ -2,6 +2,9 @@
 //! permissions and Windows hidden/system flags survive, and saving through a
 //! symbolic link updates the link's target instead of replacing the link.
 
+mod common;
+
+use common::{no_temp_files, set_readonly, tmp_copy};
 use filecrew::DoOpts;
 use filecrew::pkg::atomic_write;
 use std::path::{Path, PathBuf};
@@ -13,31 +16,9 @@ fn opts() -> DoOpts {
     DoOpts { dry: false, out: None }
 }
 
-fn fixture_copy() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("report.docx");
-    std::fs::copy(DOCX, &dest).unwrap();
-    (dir, dest)
-}
-
-fn no_temp_files(dir: &Path) {
-    let left: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".filecrew-"))
-        .collect();
-    assert!(left.is_empty(), "temp files left behind: {left:?}");
-}
-
-fn set_readonly(path: &Path, on: bool) {
-    let mut p = std::fs::metadata(path).unwrap().permissions();
-    p.set_readonly(on);
-    std::fs::set_permissions(path, p).unwrap();
-}
-
 #[test]
 fn read_only_original_is_refused_and_unchanged() {
-    let (dir, path) = fixture_copy();
+    let (dir, path) = tmp_copy(DOCX);
     let before = std::fs::read(&path).unwrap();
     set_readonly(&path, true);
     let err = filecrew::run_do(&path, EDIT, &opts()).unwrap_err();
@@ -56,7 +37,7 @@ fn read_only_original_is_refused_and_unchanged() {
 
 #[test]
 fn read_only_original_can_be_saved_to_another_path() {
-    let (dir, path) = fixture_copy();
+    let (dir, path) = tmp_copy(DOCX);
     let before = std::fs::read(&path).unwrap();
     set_readonly(&path, true);
     let out = dir.path().join("copy.docx");
@@ -80,7 +61,7 @@ fn new_file_is_created() {
 #[test]
 fn unix_mode_is_kept() {
     use std::os::unix::fs::PermissionsExt;
-    let (dir, path) = fixture_copy();
+    let (dir, path) = tmp_copy(DOCX);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
     filecrew::run_do(&path, EDIT, &opts()).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -134,7 +115,7 @@ mod windows {
 
     #[test]
     fn plain_file_does_not_become_hidden() {
-        let (dir, path) = fixture_copy();
+        let (dir, path) = tmp_copy(DOCX);
         filecrew::run_do(&path, EDIT, &opts()).unwrap();
         assert_eq!(attrs(&path) & (HIDDEN | SYSTEM), 0);
         no_temp_files(dir.path());

@@ -49,6 +49,11 @@ impl Node {
     }
 }
 
+/// Deepest element nesting [`Doc::parse`] accepts. Real documents stay far
+/// below this; a deeper file is refused so that code walking the tree
+/// recursively can't overflow the stack.
+pub const MAX_DEPTH: usize = 256;
+
 pub fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
@@ -78,6 +83,9 @@ impl<'a> Doc<'a> {
                 .with_context(|| format!("XML error near byte {pos}"))?;
             match ev {
                 Event::Start(e) => {
+                    if stack.len() >= MAX_DEPTH {
+                        bail!("XML nested too deep (more than {MAX_DEPTH} levels) near byte {pos}");
+                    }
                     let id = push(&mut nodes, &mut stack, &mut root, &e, pos, false)?;
                     nodes[id].open_end = bom + reader.buffer_position() as usize;
                     stack.push(id);
@@ -414,6 +422,21 @@ mod tests {
         assert!(Doc::parse(b"   ").is_err());
         // quick-xml 0.42 validates UTF-8 while reading.
         assert!(Doc::parse(&[&b"<a>"[..], &[0xFF], &b"</a>"[..]].concat()).is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let nested = |d: usize| format!("<a>{}x{}</a>", "<b>".repeat(d), "</b>".repeat(d));
+        // Right at the limit still parses (the root counts as one level).
+        assert!(Doc::parse(nested(MAX_DEPTH - 1).as_bytes()).is_ok());
+        let e = Doc::parse(nested(MAX_DEPTH).as_bytes()).err().expect("too deep");
+        assert!(e.to_string().contains("nested too deep"), "{e}");
+        // A file far deeper than any stack could recurse through.
+        let e = Doc::parse(nested(200_000).as_bytes()).err().expect("too deep");
+        assert!(e.to_string().contains("nested too deep"), "{e}");
+        // Unclosed, too: the limit is hit while reading, before the mismatch.
+        let e = Doc::parse("<a>".repeat(100_000).as_bytes()).err().expect("too deep");
+        assert!(e.to_string().contains("nested too deep"), "{e}");
     }
 
     #[test]

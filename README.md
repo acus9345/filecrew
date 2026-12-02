@@ -1,8 +1,8 @@
 # filecrew
 
-Lets AI agents edit Word and Excel files by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
+Lets AI agents edit Word, Excel, PowerPoint, OpenDocument and PDF form files by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
 
-**Supported: `.docx` and `.xlsx`.** Nothing else yet. `.pptx`, PDF forms, OpenDocument and iWork are planned, and each gets added only once it has round-trip tests ([plan](docs/plan.md)).
+**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods` and PDF forms (`.pdf`).** Nothing else yet. `.odp`, PDF page text and iWork (`.pages`, `.numbers`, `.key`) are planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
 
 ```text
 $ filecrew see report.docx
@@ -13,6 +13,8 @@ p3 "Revenue grew 12% in Q3, led by North."
 t1 table 4x3
   r1 Region|Q2|Q3
   r2 North|35%|38%
+  r3 South|30%|29%
+  r4 East|22%|24%
 ...
 $ filecrew do report.docx "set t1.r2.c3 '41%'; replace p2 'Q3 results (final)'; sub p3 '12%' '14%'"
 ~ t1.r2.c3 "41%"
@@ -24,12 +26,13 @@ saved report.docx
 ## What stays intact
 
 - Every part of the file that an edit doesn't touch is copied byte for byte, compressed bytes included: styles, images, charts, comments, macros, and parts filecrew can't read.
-- In the part that changes, only the target element's bytes change. The rest of the XML isn't re-serialized.
+- In the part that changes, only the target element's bytes change. The rest of the XML isn't re-serialized. One exception: an `.ods` edit also clears the cached results of formula cells that can depend on it (see below).
 - Text edits keep run formatting. `sub p3 '12%' '14%'` rewrites only the changed characters, so a bold number stays bold.
 - Saves are atomic: the new file is checked, written to a temp file next to the original, then renamed over it. If any op in a batch fails, nothing is written.
 - Saving keeps symlinks (the link stays; its target is updated), file permissions and, on Windows, hidden and system attributes. Read-only files are refused and left unchanged.
+- PDF forms are changed by an incremental update: the new file starts with the original bytes, unchanged, and the edits are appended after them.
 
-Tests edit files saved by real Word and Excel, reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs)). `cargo test -- --ignored` also opens the results in Word and Excel and fails if either one has to repair them.
+Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF forms come from LibreOffice only), reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs), [tests/pptx.rs](tests/pptx.rs), [tests/odf.rs](tests/odf.rs), [tests/pdf.rs](tests/pdf.rs)). `cargo test -- --ignored` also opens the results in Word, Excel and PowerPoint, and fails if one of them has to repair a file; loads the OpenDocument results in LibreOffice; and renders the PDF results with Windows' own PDF reader. Those checks need Office, LibreOffice and Windows installed.
 
 ## Install
 
@@ -45,13 +48,18 @@ As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `
 
 | Ref | Means |
 | --- | --- |
-| `p3` | 3rd body paragraph. `see FILE p3` also lists its runs with formatting: `"12%"[b]` |
-| `t1`, `t1.r2.c3`, `t1.r2.c3.p2` | table, cell, paragraph in a cell |
-| `img1` | image: name, alt text, size (read only) |
-| `s1`, `Sales` | sheet |
-| `s1.B3`, `Sales!B3`, `s1.A1:D20` | cell or range. `see FILE s1.B3` shows the formula, raw value and number format |
+| `p3` | 3rd body paragraph (docx, odt). `see FILE p3` also lists its runs with formatting: `"12%"[b]` |
+| `t1`, `t1.r2.c3`, `t1.r2.c3.p2` | table, cell, paragraph in a cell (docx, odt) |
+| `img1` | image: name, alt text, size (read only) (docx, odt) |
+| `s1`, `Sales` | sheet (xlsx, ods) |
+| `s1.B3`, `Sales!B3`, `s1.A1:D20` | cell or range (xlsx, ods). `see FILE s1.B3` shows the formula, raw value and number format |
+| `sl2` | slide, in presentation order (pptx) |
+| `sl2.sh3`, `sl2.sh5.sh1` | shape, or a shape inside a group (pptx) |
+| `sl2.sh3.p2`, `sl3.sh2.r2.c3`, `sl3.sh2.r2.c3.p1` | paragraph, table cell, paragraph in a cell (pptx) |
+| `sl2.notes`, `sl2.notes.p1` | speaker notes (pptx) |
+| `f1`, or the field's name | form field (pdf). `see FILE f1` shows its type, value, options and max length |
 
-Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`).
+Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`). Shapes print by placeholder type (`title`, `body`), `box` for a text box, `pic "alt text"`, `table 4x3` and `group 2`. PDF fields print one line each: `f4 choice country "Norway" [Norway|Sweden|Denmark]`.
 
 ## Editing
 
@@ -77,13 +85,52 @@ Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North
 
 New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds.
 
+**pptx**
+
+| Op | Does |
+| --- | --- |
+| `replace sl2.sh2 'text'` | new text for a shape, a paragraph or a cell. One line per paragraph in a shape; a new line inside one paragraph is a line break. Keeps the first paragraph's formatting |
+| `set sl3.sh2.r2.c3 'text'` | `set` is the same as `replace`, and the natural word for a table cell |
+| `sub sl2.sh2.p1 'old' 'new'` | replace inside a paragraph, shape, slide or notes, keeping run formatting. `sub sl2 ...` covers a slide, `sub sl2.notes ...` its notes, and `sub * ...` every slide (not the notes) |
+| `insert [before] sl2.sh2.p1 'text'` | new paragraph after (or before) a paragraph, with its formatting |
+| `delete sl2.sh2.p2` | delete a paragraph (not the only one in its text), or a text box or text shape that no animation uses |
+
+Speaker notes are edited with `replace` and `sub` on `sl2.notes`.
+
+**odt**
+
+The same ops and refs as docx. `style` only changes between heading levels (`style p2 h2`): a plain paragraph can't become a heading, and a heading can't become plain text. Paragraphs with tracked changes are refused until the changes are accepted or rejected in the editor.
+
+**ods**
+
+The same ops and refs as xlsx, with these differences:
+
+- `set` on a percentage or date needs a cell already formatted as one (`set s1.B3 41%` is refused on a plain cell, but `set s1.B3 '41%'` stores the text).
+- `set` takes one cell at a time. A merged cell is set through its top-left cell.
+- An edit drops the cached results of formulas that can depend on it, so the saved file has no stale numbers. The reply says `· formulas recalculate on open`. An opt-in test in [tests/odf.rs](tests/odf.rs) (`cargo test -- --ignored`) checks that LibreOffice recalculates them on open.
+
+**pdf**
+
+| Op | Does |
+| --- | --- |
+| `set f1 'text'` | fill a text field. Line breaks need a multiline field |
+| `set f3 on` / `off` | check box |
+| `set f5 pro` | radio button, or a choice: the value must be one of the options (`off` clears a radio) |
+| `clear f1` | empty a text field, or turn a check box or radio off |
+
+The value and the on/off state change, and the field's appearance is rebuilt from the field's own font when the text can be drawn with it. Otherwise the stored appearance is dropped and the file asks the viewer to redraw the fields. Page text is not editable: `replace`, `sub`, `insert`, `delete` and `style` on a PDF are refused.
+
 ## Not supported yet
 
 filecrew refuses most of these with a message rather than risk the file:
 
 - docx: headers, footers, footnotes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a comment anchor or ends a section.
 - xlsx: table header cells, cells inside a merged range other than its top-left cell, array formulas, and the cell holding a shared formula (other cells of a filled-down formula are fine); inserting rows or columns.
-- Password-protected files, `.doc`/`.xls`, `.docm`/`.xlsm` and templates.
+- odt: headers, footers, notes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a note or an annotation anchor; table cells that are repeated in the file (one edit would change every copy).
+- ods: merged cells other than their top-left cell, matrix formulas, and whole-column or whole-row references.
+- pptx: adding, deleting, reordering or duplicating slides; masters and layouts; pictures, charts, SmartArt, embedded objects and groups themselves (read only; a group's shapes are editable); deleting an animated shape; replacing a paragraph that holds a slide-number field (use `sub` around the field); `style`.
+- pdf: page text (all text ops); xref streams and object streams: files that use a compressed cross-reference index or compressed objects (common in PDFs from newer tools) are refused; signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
+- Password-protected files, `.doc`/`.xls`/`.ppt`, `.docm`/`.xlsm`/`.pptm`, templates (`.dotx`, `.xltx`, `.potx`), slideshows (`.ppsx`).
 - Hardlinked files: a save writes a new file, so other hard links keep the old content.
 
 ## License

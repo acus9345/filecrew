@@ -15,6 +15,8 @@ type Archive = ZipArchive<Cursor<Arc<[u8]>>>;
 
 /// Largest uncompressed part filecrew will read.
 const MAX_PART: u64 = 1 << 30;
+/// Largest file filecrew will read into memory.
+const MAX_FILE: u64 = 1 << 30;
 
 /// The file's bytes plus its parsed ZIP directory. Cloning the archive is
 /// cheap (shared bytes and metadata), so reads don't re-parse the directory.
@@ -35,10 +37,30 @@ impl Changes {
     }
 }
 
+/// Read a whole file; the error names the path. Package formats go through
+/// [`Package::open`], PDF (not a package) reads its bytes with this.
+pub fn read_file(path: &Path) -> Result<Vec<u8>> {
+    let read = || -> std::io::Result<Option<Vec<u8>>> {
+        let file = std::fs::File::open(path)?;
+        // The size is checked before anything is allocated, and the read itself
+        // is capped in case the file grows meanwhile.
+        let len = file.metadata()?.len();
+        if len > MAX_FILE {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64 <= MAX_FILE).then_some(bytes))
+    };
+    match read().with_context(|| format!("can't read {}", path.display()))? {
+        Some(bytes) => Ok(bytes),
+        None => bail!("{} is larger than 1 GiB; filecrew won't load it", path.display()),
+    }
+}
+
 impl Package {
     pub fn open(path: &Path) -> Result<Package> {
-        let bytes = std::fs::read(path).with_context(|| format!("can't read {}", path.display()))?;
-        Package::from_bytes(bytes)
+        Package::from_bytes(read_file(path)?)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Package> {

@@ -1,0 +1,185 @@
+//! PDF forms: see the AcroForm fields, fill them by incremental update.
+//!
+//! A PDF is not a ZIP package, so `lib.rs` never opens a [`crate::pkg::Package`]
+//! for it. It reads the whole file (`pkg::read_file`), calls the two
+//! functions below, and saves any returned bytes with `pkg::atomic_write`:
+//!
+//! - [`see`]: the compact tree (or one ref's detail when `opts.focus` is
+//!   set), shaped like `docx::see`.
+//! - [`plan`]: apply the parsed ops in memory. Returns the reply lines and the
+//!   complete new file, which is the original bytes untouched with one
+//!   update appended; it never writes anything itself.
+//!
+//! Refs are `f1`, `f2`... for the form's fields in tree order; a field's full
+//! name (`name`, `addr.city`) works too. Ops: `set <field> <value>` (text, a
+//! choice option, a radio state, `on`/`off` for a check box) and
+//! `clear <field>`. Page text is not editable.
+//!
+//! The update changes only what a field edit needs: the field's `/V`, its
+//! widgets' `/AS` (check boxes and radios) or `/AP` (text and choice fields,
+//! with a new uncompressed appearance stream), each spliced into the original
+//! object's bytes. Anything outside what is tested is refused: encryption,
+//! cross-reference or object streams, XFA, signed files, read-only fields,
+//! rich text, password and comb fields, push buttons.
+//!
+//! The parser reads hostile input: every offset and length is checked, nesting
+//! and object sizes are bounded, and no input can panic it.
+
+mod ap;
+mod file;
+mod form;
+mod lex;
+mod text;
+mod update;
+
+#[cfg(test)]
+mod tests;
+
+use crate::script::Op;
+use crate::{Lines, SeeOpts, plural, q};
+use anyhow::{Context, Result, bail};
+use file::File;
+use form::{Change, Form};
+use std::collections::HashMap;
+use update::Updates;
+
+pub fn see(bytes: &[u8], name: &str, opts: &SeeOpts) -> Result<String> {
+    let file = File::open(bytes)?;
+    let form = Form::load(&file)?;
+    let n = form.fields.len();
+    let limit = if opts.full { usize::MAX } else { opts.budget };
+    let mut out = Lines::new(limit);
+    let mut range = 0..n;
+    if let Some(f) = &opts.focus {
+        match form.range(f)? {
+            Some(rg) => range = rg,
+            None => {
+                let i = form.resolve_ref(f)?;
+                out.force(&form.line(i)?);
+                out.force(&form.detail(i)?);
+                return Ok(out.finish(name));
+            }
+        }
+    } else {
+        let pages = match form.pages() {
+            Some(p) => plural(p, "page"),
+            None => "unknown page count".to_string(),
+        };
+        out.force(&format!("{name} pdf {pages}, {}", plural(n, "form field")));
+    }
+    for i in range {
+        if out.full() {
+            out.push("", None);
+            continue;
+        }
+        // The "more" hint reads on from here to the last field.
+        let hint = format!("f{}:f{n}", i + 1);
+        out.push(&form.line(i)?, Some(&hint));
+    }
+    Ok(out.finish(name))
+}
+
+pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> {
+    // Verbs are checked before the file is opened: page text can't be edited
+    // in any PDF, so say so whatever the file is.
+    for (i, op) in ops.iter().enumerate() {
+        let ctx = || format!("op {} `{}`", i + 1, op.source);
+        match op.verb.as_str() {
+            "set" | "clear" => {}
+            "replace" | "sub" | "insert" | "delete" | "style" => bail!(
+                "{}: PDF page text editing is not supported; only form fields. Use set <field> '<value>' or clear <field>",
+                ctx()
+            ),
+            v => bail!("{}: unknown verb '{v}' for pdf; use set, clear", ctx()),
+        }
+    }
+    let file = File::open(bytes)?;
+    let form = Form::load(&file)?;
+    if form.fields.is_empty() {
+        bail!("this PDF has no form fields to fill; filecrew edits form fields only, not page text");
+    }
+    form.check_editable_file()?;
+    if file.next_num > update::MAX_OBJECT {
+        bail!(
+            "PDF's /Size is {}; filecrew only edits files whose object numbers stay below {}",
+            file.next_num,
+            update::MAX_OBJECT + 1
+        );
+    }
+
+    // The last op on a field wins; the reply shows each field once, in the
+    // order the ops first named it.
+    let mut order: Vec<usize> = Vec::new();
+    let mut changes: HashMap<usize, Change> = HashMap::new();
+    for (i, op) in ops.iter().enumerate() {
+        let ctx = || format!("op {} `{}`", i + 1, op.source);
+        let (field, change) = match op.verb.as_str() {
+            "set" => {
+                op.expect_args(2, "set <field> <value>").with_context(ctx)?;
+                let f = form.resolve_ref(&op.args[0].text).with_context(ctx)?;
+                (f, form.change_set(f, &op.args[1].text).with_context(ctx)?)
+            }
+            _ => {
+                op.expect_args(1, "clear <field>").with_context(ctx)?;
+                let f = form.resolve_ref(&op.args[0].text).with_context(ctx)?;
+                (f, form.change_clear(f).with_context(ctx)?)
+            }
+        };
+        if changes.insert(field, change).is_none() {
+            order.push(field);
+        }
+    }
+
+    let mut upd = Updates::new(file.next_num);
+    let mut dropped: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    for &i in &order {
+        let change = &changes[&i];
+        if form.apply(i, change, &mut upd)? {
+            dropped.push(format!("f{}", i + 1));
+        }
+        let shown = match change {
+            Change::Check(_) => Form::expected(change),
+            Change::Radio(None) => "off".to_string(),
+            _ => q(&Form::expected(change), 60),
+        };
+        lines.push(format!("~ f{} {shown}", i + 1));
+    }
+    if !dropped.is_empty() {
+        form.ensure_need_appearances(&mut upd);
+        lines.push(format!(
+            "· {}: no appearance could be built from the PDF's own font, so the stored one was dropped; NeedAppearances is set and viewers redraw the field from its value",
+            dropped.join(", ")
+        ));
+    }
+    let out = upd.write(&file)?;
+    verify(bytes, &out, &form, &changes)?;
+    Ok((lines, Some(out)))
+}
+
+/// Re-read the new file: the original is an exact prefix, every field is
+/// still there, edited fields hold what was asked and the rest are as they were.
+fn verify(orig: &[u8], out: &[u8], before: &Form, changes: &HashMap<usize, Change>) -> Result<()> {
+    if !out.starts_with(orig) {
+        bail!("internal error: the update does not keep the original bytes");
+    }
+    let file = File::open(out).context("internal error: the updated PDF does not parse")?;
+    let after = Form::load(&file).context("internal error: the updated form does not parse")?;
+    if after.fields.len() != before.fields.len() {
+        bail!("internal error: the update changed the number of fields");
+    }
+    for (i, (b, a)) in before.fields.iter().zip(&after.fields).enumerate() {
+        if a.name != b.name {
+            bail!("internal error: the update renamed f{}", i + 1);
+        }
+        let want = match changes.get(&i) {
+            Some(c) => Form::expected(c),
+            None => before.display_value(b)?,
+        };
+        let got = after.display_value(a)?;
+        if got != want {
+            bail!("internal error: f{} reads back as {} instead of {}", i + 1, q(&got, 40), q(&want, 40));
+        }
+    }
+    Ok(())
+}

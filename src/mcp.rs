@@ -5,10 +5,16 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-const SEE_DESC: &str = "Read a .docx/.xlsx as a compact tree with refs (p3, t1.r2.c3, s1.B3). Pass ref to zoom in.";
-const DO_DESC: &str = "Edit a .docx/.xlsx by ref in one batch; saves atomically, keeps untouched XML byte-for-byte; replies only with changes. \
-docx: replace p3 'text'; set t1.r2.c3 'text'; sub p3|* 'old' 'new'; insert [before] p3 'text'; delete p3; style p3 Heading2. \
-xlsx: set s1.B3 42|'text'|=SUM(B1:B2)|41%|2025-11-30; clear s1.B3. Separate ops with ;";
+const SEE_DESC: &str = "Read a .docx/.xlsx/.pptx/.odt/.ods/.pdf as a compact tree with refs. Pass ref to zoom in. \
+docx: p3, t1.r2.c3. xlsx: s1, s1.B3, Sales!B3. pptx: sl2, sl2.sh3, sl3.sh2.r2.c3, sl2.notes. \
+odt: as docx. ods: as xlsx. pdf: f1, or the field name.";
+const DO_DESC: &str = "Edit a file by ref in one batch; saves atomically, keeps untouched bytes; replies only with changes. Separate ops with ;\n\
+docx: replace p3 'text'; set t1.r2.c3 'text'; sub p3|* 'old' 'new'; insert [before] p3 'text'; delete p3; style p3 Heading2.\n\
+xlsx: set s1.B3 42|'text'|=SUM(B1:B2)|41%|2025-11-30|TRUE; clear s1.B3.\n\
+pptx: replace|set sl2.sh2 'text' (shape, paragraph or cell); sub sl2.sh2|sl2|sl2.notes|* 'old' 'new'; insert [before] sl2.sh2.p1 'text'; delete sl2.sh2.p2.\n\
+odt: as docx, but style only changes heading levels (style p2 h2).\n\
+ods: as xlsx.\n\
+pdf: set f1 'text'; set f3 on|off (check box); set f5 pro (radio or choice); clear f1. Form fields only, no page text.";
 
 fn tools() -> Value {
     json!({ "tools": [
