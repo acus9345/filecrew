@@ -12,6 +12,10 @@ file that fails to load makes the script exit with 1. Output:
     OK <file> sheets=N
       [Sales] used=A1:F12
         D2 =SUM(B2:C2) = 2550
+    OK <file> slides=N
+      sl2 hidden=False
+        [OutlinerShape] Revenue grew 14% in Q3 <number> / North led
+        [notes] Mention the North figure
 """
 import importlib
 import os
@@ -62,6 +66,43 @@ def check_sheets(doc, path):
                     print("    %s%d %s = %s" % (col_name(c), r + 1, f, cell.String))
 
 
+def one_line(s):
+    return " / ".join(s.replace(chr(13), "").split(chr(10)))
+
+
+def slide_shapes(shapes, indent):
+    """The text LibreOffice reads from a page's shapes: groups and tables are opened."""
+    for i in range(shapes.Count):
+        sh = shapes.getByIndex(i)
+        kind = sh.ShapeType.rsplit(".", 1)[-1]
+        if kind == "GroupShape":
+            print("%s[group] %d shapes" % (indent, sh.Count))
+            slide_shapes(sh, indent + "  ")
+        elif kind == "TableShape":
+            model = sh.Model
+            for r in range(model.Rows.Count):
+                cells = [one_line(model.getCellByPosition(c, r).String) for c in range(model.Columns.Count)]
+                print("%s[table] r%d %s" % (indent, r + 1, "|".join(cells)))
+        elif kind == "GraphicObjectShape":
+            print("%s[%s] %s" % (indent, kind, one_line(sh.Description or sh.Title or "")))
+        elif hasattr(sh, "String") and sh.String != "":
+            print("%s[%s] %s" % (indent, kind, one_line(sh.String)))
+
+
+def check_slides(doc, path):
+    pages = doc.DrawPages
+    print("OK %s slides=%d" % (os.path.basename(path), pages.Count))
+    for i in range(pages.Count):
+        page = pages.getByIndex(i)
+        print("  sl%d hidden=%s" % (i + 1, not page.Visible))
+        slide_shapes(page, "    ")
+        notes = page.NotesPage
+        for k in range(notes.Count):
+            sh = notes.getByIndex(k)
+            if sh.ShapeType.endswith("NotesShape") and sh.String != "":
+                print("    [notes] %s" % one_line(sh.String))
+
+
 def main():
     pipe, files = sys.argv[1], sys.argv[2:]
     desktop = lo.connect(pipe)
@@ -79,6 +120,8 @@ def main():
                     check_sheets(doc, path)
                 elif doc.supportsService("com.sun.star.text.TextDocument"):
                     check_text(doc, path)
+                elif doc.supportsService("com.sun.star.presentation.PresentationDocument"):
+                    check_slides(doc, path)
                 else:
                     raise RuntimeError("opened as something else")
             finally:

@@ -53,11 +53,12 @@ def parse_args(argv=None):
     return argv[0], argv[1], argv[2]
 
 
-def connect(pipe, timeout=90.0, delay=0.5):
-    """Connect to soffice on `pipe` and return its Desktop.
+def connect_context(pipe, timeout=90.0, delay=0.5):
+    """Connect to soffice on `pipe` and return its component context.
 
     soffice takes a few seconds to open the pipe (longer on a fresh profile),
-    so connecting is retried until `timeout` seconds have passed.
+    so connecting is retried until `timeout` seconds have passed. The context's
+    ServiceManager makes services that no document makes (a shape collection).
     """
     local = uno.getComponentContext()
     resolver = local.ServiceManager.createInstanceWithContext(
@@ -67,9 +68,7 @@ def connect(pipe, timeout=90.0, delay=0.5):
     last = None
     while True:
         try:
-            ctx = resolver.resolve(url)
-            return ctx.ServiceManager.createInstanceWithContext(
-                "com.sun.star.frame.Desktop", ctx)
+            return resolver.resolve(url)
         except Exception as e:  # not listening yet
             last = e
         if time.monotonic() >= deadline:
@@ -77,3 +76,10 @@ def connect(pipe, timeout=90.0, delay=0.5):
                 "could not connect to LibreOffice on pipe %r within %ss: %s"
                 % (pipe, timeout, last))
         time.sleep(delay)
+
+
+def connect(pipe, timeout=90.0, delay=0.5):
+    """Connect to soffice on `pipe` and return its Desktop (see connect_context)."""
+    ctx = connect_context(pipe, timeout, delay)
+    return ctx.ServiceManager.createInstanceWithContext(
+        "com.sun.star.frame.Desktop", ctx)

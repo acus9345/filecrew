@@ -1,4 +1,4 @@
-//! Helpers shared by [`crate::odt`] and [`crate::ods`] (OpenDocument:
+//! Helpers shared by [`crate::odt`], [`crate::ods`] and [`crate::odp`] (OpenDocument:
 //! `mimetype`, `META-INF/manifest.xml`, `content.xml`, `styles.xml`).
 //!
 //! - [`open`] checks the package is a plain, unencrypted OpenDocument file of
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 pub const MIME_TEXT: &str = "application/vnd.oasis.opendocument.text";
 pub const MIME_SHEET: &str = "application/vnd.oasis.opendocument.spreadsheet";
+pub const MIME_PRESENTATION: &str = "application/vnd.oasis.opendocument.presentation";
 pub const CONTENT: &str = "content.xml";
 pub const STYLES: &str = "styles.xml";
 
@@ -53,6 +54,7 @@ pub struct Ns {
     pub office: String,
     pub style: String,
     pub draw: String,
+    pub presentation: String,
     pub svg: String,
     pub number: String,
     pub fo: String,
@@ -76,6 +78,7 @@ impl Ns {
             office: find(&od("office:1.0")).unwrap_or_else(|| "office:".into()),
             style: find(&od("style:1.0")).unwrap_or_else(|| "style:".into()),
             draw: find(&od("drawing:1.0")).unwrap_or_else(|| "draw:".into()),
+            presentation: find(&od("presentation:1.0")).unwrap_or_else(|| "presentation:".into()),
             svg: find(&od("svg-compatible:1.0")).unwrap_or_else(|| "svg:".into()),
             number: find(&od("datastyle:1.0")).unwrap_or_else(|| "number:".into()),
             fo: find(&od("xsl-fo-compatible:1.0")).unwrap_or_else(|| "fo:".into()),
@@ -250,6 +253,8 @@ pub struct Leaf {
     pub text: String,
     /// The paragraph or the innermost `text:span` / `text:a` around it.
     pub owner: usize,
+    /// For an [`LeafKind::Opaque`] leaf made by an element (a field, ruby): that element.
+    pub elem: Option<usize>,
 }
 
 impl Leaf {
@@ -318,7 +323,7 @@ impl Walk<'_, '_> {
     }
 
     fn push(&mut self, kind: LeafKind, text: String, owner: usize) {
-        self.out.leaves.push(Leaf { kind, text, owner });
+        self.out.leaves.push(Leaf { kind, text, owner, elem: None });
     }
 
     fn raw(&mut self, start: usize, end: usize, owner: usize) {
@@ -416,6 +421,9 @@ impl Walk<'_, '_> {
         self.at_start = false;
         self.prev_space = false;
         self.push(LeafKind::Opaque, text, owner);
+        if let Some(l) = self.out.leaves.last_mut() {
+            l.elem = Some(c);
+        }
     }
 }
 
@@ -528,6 +536,8 @@ pub struct StyleDef {
     pub data_style: Option<String>,
     /// `table:display="false"` in the style's table properties.
     pub hidden: bool,
+    /// `presentation:visibility` in a page style's `style:drawing-page-properties`.
+    pub visibility: Option<String>,
     /// Attributes of `style:text-properties`, by local name.
     pub text: Vec<(String, String)>,
 }
@@ -610,6 +620,9 @@ impl Styles {
                             .any(|k| pn.attr_exact(&format!("{}{k}", ns.fo)).is_some_and(|v| v != "auto"));
                     } else if is(doc, p, &ns.style, "table-properties") {
                         def.hidden = doc.node(p).attr_exact(&format!("{}display", ns.table)) == Some("false");
+                    } else if is(doc, p, &ns.style, "drawing-page-properties") {
+                        def.visibility =
+                            doc.node(p).attr_exact(&format!("{}visibility", ns.presentation)).map(str::to_string);
                     }
                 }
                 let key = (def.family.clone(), def.name.clone());

@@ -1,6 +1,6 @@
 # Opens files in real Word/Excel/PowerPoint (COM, invisible) and prints what Office reads.
 # Fails if Office can't open a file or opens it in repair mode.
-#   pwsh tests/office-check.ps1 a.docx b.xlsx c.pptx
+#   pwsh tests/office-check.ps1 a.docx b.xlsx c.pptx d.odp
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Files)
 $ErrorActionPreference = 'Stop'
 $fail = 0
@@ -37,7 +37,7 @@ try {
                 }
                 $wb.Close($false)
             } catch { Write-Output "FAIL $f $($_.Exception.Message)"; $fail++ }
-        } elseif ($p -like '*.pptx') {
+        } elseif ($p -like '*.pptx' -or $p -like '*.odp') {   # PowerPoint opens .odp too
             if (-not $ppt) { $ppt = New-Object -ComObject PowerPoint.Application }
             try {
                 # Open(FileName, ReadOnly, Untitled, WithWindow); msoTrue = -1, msoFalse = 0.

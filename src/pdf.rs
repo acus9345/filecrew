@@ -18,15 +18,20 @@
 //! The update changes only what a field edit needs: the field's `/V`, its
 //! widgets' `/AS` (check boxes and radios) or `/AP` (text and choice fields,
 //! with a new uncompressed appearance stream), each spliced into the original
-//! object's bytes. Anything outside what is tested is refused: encryption,
-//! cross-reference or object streams, XFA, signed files, read-only fields,
-//! rich text, password and comb fields, push buttons.
+//! object's bytes. A file whose newest cross-reference section is a stream
+//! (PDF 1.5, often with objects inside object streams) is read and updated
+//! too: the update ends in a cross-reference stream, and an object that sat in
+//! an object stream is written out again as a plain object. Anything outside
+//! what is tested is refused: encryption, filters other than FlateDecode on
+//! those two kinds of stream, XFA, signed files, read-only fields, rich text,
+//! password and comb fields, push buttons.
 //!
 //! The parser reads hostile input: every offset and length is checked, nesting
 //! and object sizes are bounded, and no input can panic it.
 
 mod ap;
 mod file;
+mod filter;
 mod form;
 mod lex;
 mod text;

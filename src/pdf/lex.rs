@@ -447,6 +447,59 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// `o` written out as PDF text. For a value that came from an object stream,
+/// whose spans don't point into the file, or whenever its original bytes are
+/// not at hand. Strings are written in hex, so binary content survives.
+pub fn serialize(o: &Obj, out: &mut Vec<u8>) {
+    match &o.val {
+        Val::Null => out.extend_from_slice(b"null"),
+        Val::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Val::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Val::Real(r) => out.extend_from_slice(r.to_string().as_bytes()),
+        Val::Name(n) => out.extend_from_slice(&name_bytes(n)),
+        Val::Str(s) => {
+            out.push(b'<');
+            for b in s {
+                out.extend_from_slice(format!("{b:02X}").as_bytes());
+            }
+            out.push(b'>');
+        }
+        Val::Array(items) => {
+            out.push(b'[');
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                serialize(it, out);
+            }
+            out.push(b']');
+        }
+        Val::Dict(d) => {
+            out.extend_from_slice(b"<<");
+            for e in &d.entries {
+                out.extend_from_slice(&name_bytes(&e.key));
+                out.push(b' ');
+                serialize(&e.val, out);
+                out.push(b' ');
+            }
+            out.extend_from_slice(b">>");
+        }
+        Val::Ref(n, g) => out.extend_from_slice(format!("{n} {g} R").as_bytes()),
+    }
+}
+
+fn name_bytes(n: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'/'];
+    for &b in n {
+        if is_regular(b) && b != b'#' && (0x21..=0x7E).contains(&b) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("#{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
 /// Parse one value from the start of `buf` (tests and DA strings).
 #[cfg(test)]
 pub fn parse_all(buf: &[u8]) -> Result<Obj> {
@@ -499,6 +552,23 @@ mod tests {
         assert_eq!(&src[b.val.start..b.val.end], b"[1 2 0 R]");
         let c = d.get("C").unwrap().dict().unwrap();
         assert_eq!(&src[c.get("D").unwrap().start..c.get("D").unwrap().end], b"(x)");
+    }
+
+    #[test]
+    fn serialize_reads_back_the_same() {
+        let src = b"<</A 1/B[1.5 (a\\)b) <00FF> /N#20m null true 3 0 R]/C<</D -2>>>>";
+        let o = parse_all(src).unwrap();
+        let mut out = Vec::new();
+        serialize(&o, &mut out);
+        let again = parse_all(&out).unwrap();
+        let mut out2 = Vec::new();
+        serialize(&again, &mut out2);
+        assert_eq!(out, out2);
+        let b = again.dict().unwrap().get("B").unwrap().array().unwrap();
+        assert_eq!(b[1].string().unwrap(), b"a)b");
+        assert_eq!(b[2].string().unwrap(), &[0, 255]);
+        assert_eq!(b[3].name().unwrap(), b"N m");
+        assert!(matches!(b[6].val, Val::Ref(3, 0)));
     }
 
     #[test]

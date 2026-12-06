@@ -270,8 +270,11 @@ pub fn load_font(file: &File, dr: Option<&Obj>, name: &[u8]) -> Result<Option<Fo
         None if base.contains("courier") => Metrics::Builtin(Family::Courier),
         None => Metrics::Unknown,
     };
-    // The font's value verbatim, as bytes: a direct dictionary may hold binary strings.
-    let res = file.buf[entry.val.start..entry.val.end].to_vec();
+    // The font's value as PDF text. Written out from the parsed value, not
+    // sliced from the file, since it may sit in an object stream; strings come
+    // out in hex, so a direct dictionary's binary strings survive.
+    let mut res = Vec::new();
+    super::lex::serialize(&entry.val, &mut res);
     Ok(Some(FontInfo { name: name.to_vec(), res, metrics, winansi }))
 }
 

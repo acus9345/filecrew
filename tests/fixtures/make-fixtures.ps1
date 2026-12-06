@@ -3,18 +3,18 @@
 # refresh them:
 #   pwsh tests/fixtures/make-fixtures.ps1                # every section
 #   pwsh tests/fixtures/make-fixtures.ps1 -Only pptx     # one or more sections:
-#   pwsh tests/fixtures/make-fixtures.ps1 -Only docx,xlsx   # docx xlsx pptx odf-ms
+#   pwsh tests/fixtures/make-fixtures.ps1 -Only docx,xlsx   # docx xlsx pptx odf-ms odp-ms
 # Sections write only their own files, so one can be refreshed without
 # touching the others. LibreOffice-made fixtures: make-lo-fixtures.ps1.
 param(
-    [string[]] $Only = @('docx', 'xlsx', 'pptx', 'odf-ms'),
+    [string[]] $Only = @('docx', 'xlsx', 'pptx', 'odf-ms', 'odp-ms'),
     # Where the fixtures are written; the default is the committed folder.
     [string] $OutDir = $PSScriptRoot
 )
 $ErrorActionPreference = 'Stop'
 $dir = $OutDir
 
-$sections = 'docx', 'xlsx', 'pptx', 'odf-ms'
+$sections = 'docx', 'xlsx', 'pptx', 'odf-ms', 'odp-ms'
 # `pwsh -File ... -Only docx,xlsx` arrives as one string, so split it here.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
 $unknown = @($Only | Where-Object { $_ -notin $sections })
@@ -266,6 +266,25 @@ if ($Only -contains 'odf-ms') {
         $wb.SaveAs($out, 60)   # xlOpenDocumentSpreadsheet
         $wb.Close($false)
     } finally { $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) }
+}
+
+# ---------- OpenDocument presentation saved by PowerPoint (odp-ms) ----------
+# The second producer for the odp tests: PowerPoint opens the committed
+# deck.pptx and SaveAs(path, 35) writes deck-ppt.odp. Run it after the pptx
+# section (or on the committed deck.pptx) so both decks hold the same content.
+# The LibreOffice-made deck.odp comes from make-lo-fixtures.ps1 (-Only odp).
+if ($Only -contains 'odp-ms') {
+    $ppt = New-Object -ComObject PowerPoint.Application
+    try {
+        $src = Join-Path $dir 'deck.pptx'
+        if (-not (Test-Path -LiteralPath $src)) { throw "odp-ms needs $src (run the pptx section first)" }
+        # Open(FileName, ReadOnly, Untitled, WithWindow); msoTrue = -1, msoFalse = 0.
+        $pres = $ppt.Presentations.Open($src, -1, 0, 0)
+        $out = Join-Path $dir 'deck-ppt.odp'
+        if (Test-Path $out) { Remove-Item $out }
+        $pres.SaveAs($out, 35)   # ppSaveAsOpenDocumentPresentation
+        $pres.Close()
+    } finally { $ppt.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) }
 }
 
 [GC]::Collect(); [GC]::WaitForPendingFinalizers()

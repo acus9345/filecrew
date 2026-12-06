@@ -186,8 +186,8 @@ fn odf_formats_are_listed_as_supported() {
     for ext in ["odt", "ods"] {
         assert!(filecrew::SUPPORTED.iter().any(|(e, _)| *e == ext), ".{ext} not listed");
     }
-    // .odp stays planned.
-    let e = filecrew::see(Path::new("deck.odp"), &SeeOpts::default()).unwrap_err();
+    // iWork stays planned.
+    let e = filecrew::see(Path::new("deck.key"), &SeeOpts::default()).unwrap_err();
     assert!(e.to_string().contains("not supported yet"), "{e}");
 }
 

@@ -88,6 +88,11 @@ impl Field {
     pub fn get(&self, key: &str) -> Option<&Obj> {
         self.lineage.iter().find_map(|n| n.dict().get(key))
     }
+    /// Like `get`, with the number of the object the value is in: a direct
+    /// value's offsets mean something only inside that object.
+    pub fn get_in(&self, key: &str) -> Option<(u32, &Obj)> {
+        self.lineage.iter().find_map(|n| n.dict().get(key).map(|o| (n.num, o)))
+    }
     pub fn has(&self, bit: u32) -> bool {
         self.ff & bit != 0
     }
@@ -111,11 +116,13 @@ pub struct Form<'f, 'a> {
 }
 
 /// Where an `/Opt` array lives: an object number and a byte offset can be the
-/// same number, so they are kept apart.
+/// same number, so they are kept apart. A direct array is named by the object
+/// it is in and its offset there (an object in an object stream has offsets of
+/// its own).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum OptKey {
     Obj(u32),
-    At(usize),
+    At(u32, usize),
 }
 
 /// One entry of a choice field's `/Opt`.
@@ -195,8 +202,7 @@ impl<'f, 'a> Form<'f, 'a> {
     }
 
     /// Pages in the document (the page tree root's `/Count`).
-    /// `None` when it can't be read (a hybrid file may keep the page tree in
-    /// an object stream); the count is only for the header line.
+    /// `None` when it can't be read; the count is only for the header line.
     pub fn pages(&self) -> Option<usize> {
         let p = self.catalog.dict()?.get("Pages")?;
         let r = self.file.resolve(p).ok()?;
@@ -275,8 +281,8 @@ impl<'f, 'a> Form<'f, 'a> {
 
     /// The field's `/Opt`, read once per array however many fields share it.
     pub fn options(&self, f: &Field) -> Result<Rc<Vec<Opt>>> {
-        let Some(o) = f.get("Opt") else { return Ok(Rc::new(Vec::new())) };
-        let key = o.reference().map_or(OptKey::At(o.start), OptKey::Obj);
+        let Some((owner, o)) = f.get_in("Opt") else { return Ok(Rc::new(Vec::new())) };
+        let key = o.reference().map_or(OptKey::At(owner, o.start), OptKey::Obj);
         if let Some(hit) = self.opt_cache.borrow().get(&key) {
             return Ok(hit.clone());
         }
@@ -522,9 +528,6 @@ impl<'f, 'a> Form<'f, 'a> {
 
     /// Reasons the file as a whole must not be edited, however the ops read.
     pub fn check_editable_file(&self) -> Result<()> {
-        if self.file.hybrid {
-            bail!("PDF keeps some objects in compressed object streams (hybrid cross-reference); filecrew can't edit it");
-        }
         if self.catalog.dict().is_some_and(|d| d.get("Perms").is_some()) {
             bail!("PDF has a /Perms entry (certified or signed document); editing could invalidate its signature");
         }

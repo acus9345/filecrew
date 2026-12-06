@@ -2,7 +2,7 @@
 
 Lets AI agents edit Word, Excel, PowerPoint, OpenDocument and PDF form files by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
 
-**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods` and PDF forms (`.pdf`).** Nothing else yet. `.odp`, PDF page text and iWork (`.pages`, `.numbers`, `.key`) are planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
+**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` and PDF forms (`.pdf`).** Nothing else yet. PDF page text and iWork (`.pages`, `.numbers`, `.key`) are planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
 
 ```text
 $ filecrew see report.docx
@@ -32,7 +32,7 @@ saved report.docx
 - Saving keeps symlinks (the link stays; its target is updated), file permissions and, on Windows, hidden and system attributes. Read-only files are refused and left unchanged.
 - PDF forms are changed by an incremental update: the new file starts with the original bytes, unchanged, and the edits are appended after them.
 
-Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF forms come from LibreOffice only), reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs), [tests/pptx.rs](tests/pptx.rs), [tests/odf.rs](tests/odf.rs), [tests/pdf.rs](tests/pdf.rs)). `cargo test -- --ignored` also opens the results in Word, Excel and PowerPoint, and fails if one of them has to repair a file; loads the OpenDocument results in LibreOffice; and renders the PDF results with Windows' own PDF reader. Those checks need Office, LibreOffice and Windows installed.
+Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF forms come from LibreOffice only), reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs), [tests/pptx.rs](tests/pptx.rs), [tests/odf.rs](tests/odf.rs), [tests/odp.rs](tests/odp.rs), [tests/pdf.rs](tests/pdf.rs)). `cargo test -- --ignored` also opens the results in Word, Excel and PowerPoint (PowerPoint also opens the .odp results), and fails if one of them has to repair a file; loads the OpenDocument results in LibreOffice; and renders the PDF results with Windows' own PDF reader. Those checks need Office, LibreOffice and Windows installed.
 
 ## Install
 
@@ -53,10 +53,10 @@ As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `
 | `img1` | image: name, alt text, size (read only) (docx, odt) |
 | `s1`, `Sales` | sheet (xlsx, ods) |
 | `s1.B3`, `Sales!B3`, `s1.A1:D20` | cell or range (xlsx, ods). `see FILE s1.B3` shows the formula, raw value and number format |
-| `sl2` | slide, in presentation order (pptx) |
-| `sl2.sh3`, `sl2.sh5.sh1` | shape, or a shape inside a group (pptx) |
-| `sl2.sh3.p2`, `sl3.sh2.r2.c3`, `sl3.sh2.r2.c3.p1` | paragraph, table cell, paragraph in a cell (pptx) |
-| `sl2.notes`, `sl2.notes.p1` | speaker notes (pptx) |
+| `sl2` | slide, in presentation order (pptx, odp) |
+| `sl2.sh3`, `sl2.sh5.sh1` | shape, or a shape inside a group (pptx, odp) |
+| `sl2.sh3.p2`, `sl3.sh2.r2.c3`, `sl3.sh2.r2.c3.p1` | paragraph, table cell, paragraph in a cell (pptx, odp) |
+| `sl2.notes`, `sl2.notes.p1` | speaker notes (pptx, odp) |
 | `f1`, or the field's name | form field (pdf). `see FILE f1` shows its type, value, options and max length |
 
 Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`). Shapes print by placeholder type (`title`, `body`), `box` for a text box, `pic "alt text"`, `table 4x3` and `group 2`. PDF fields print one line each: `f4 choice country "Norway" [Norway|Sweden|Denmark]`.
@@ -101,6 +101,15 @@ In xlsx and ods, `set` with `41%` or a date like `2025-11-30` is refused unless 
 
 Speaker notes are edited with `replace` and `sub` on `sl2.notes`.
 
+**odp**
+
+The same refs and ops as pptx. A slide is a `draw:page`, a shape any `draw:frame`, `draw:custom-shape`, `draw:g` ... on it, a table the `table:table` inside a frame, and the notes the notes frame of the page. Shapes print by `presentation:class` (`title`, `subtitle`, `body`, others as written), `box` for a text box or autoshape, `pic "alt text"`, `table 4x3`, `chart` or `object` (read only) and `group 2`; a hidden slide prints `sl4 hidden`. A bullet prints `li` (`li2` one level in). A slide-number or date field prints as `‹#›` or `‹date›`. Differences from pptx:
+
+- An empty placeholder (an empty text frame, an empty table cell, the empty notes frame LibreOffice keeps on a slide) can be filled with `replace`; it stops being a placeholder. A slide with no notes frame at all has no notes to edit.
+- A table cell that is covered by a merge, or that the file stores as a repeated run of cells, is refused: one edit would change every copy.
+- A shape is "animated" when an `anim:*` node targets it (`smil:targetElement`), by its `xml:id` or `draw:id`, or the old `presentation:animations` names it; text is animated by paragraph when a node targets a paragraph's `text:id` or `xml:id`.
+- Paragraphs with tracked changes are refused until the changes are accepted or rejected in the editor.
+
 **odt**
 
 The same ops and refs as docx. `style` only changes between heading levels (`style p2 h2`): a plain paragraph can't become a heading, and a heading can't become plain text. Paragraphs with tracked changes are refused until the changes are accepted or rejected in the editor.
@@ -138,8 +147,9 @@ filecrew refuses most of these with a message rather than risk the file:
 - xlsx: table header cells, cells inside a merged range other than its top-left cell, array formulas, and the cell holding a shared formula (other cells of a filled-down formula are fine); inserting rows or columns.
 - odt: headers, footers, notes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a note or an annotation anchor; table cells that are repeated in the file (one edit would change every copy).
 - ods: merged cells other than their top-left cell, matrix formulas, and whole-column or whole-row references.
+- odp: the same as pptx (slides can't be added, deleted, reordered or duplicated; masters and layouts, pictures, charts, objects and groups themselves are read only; a text shape that an animation targets isn't deleted; a paragraph holding a field isn't replaced; `style`), plus covered and repeated table cells, and `.fodp` (flat) and `.otp` (template) files.
 - pptx: adding, deleting, reordering or duplicating slides; masters and layouts; pictures, charts, SmartArt, embedded objects and groups themselves (read only; a group's shapes are editable); deleting an animated shape; replacing a paragraph that holds a slide-number field (use `sub` around the field); `style`.
-- pdf: page text (all text ops); xref streams and object streams: files that use a compressed cross-reference index or compressed objects (common in PDFs from newer tools) are refused; signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
+- pdf: page text (all text ops); encrypted files; streams with a filter other than FlateDecode in the cross-reference or object streams (xref streams and object streams are otherwise read and updated); signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
 - Password-protected files, `.doc`/`.xls`/`.ppt`, `.docm`/`.xlsm`/`.pptm`, templates (`.dotx`, `.xltx`, `.potx`), slideshows (`.ppsx`).
 - Hardlinked files: a save writes a new file, so other hard links keep the old content.
 

@@ -1,7 +1,7 @@
 # Opens files in a headless LibreOffice and prints what it read (see
 # lo-check.py). Fails if a file doesn't load. Own pipe and profile, like
 # make-lo-fixtures.ps1, so a LibreOffice the user has open is left alone.
-#   pwsh tests/lo-check.ps1 a.odt b.ods
+#   pwsh tests/lo-check.ps1 a.odt b.ods c.odp
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Files)
 $ErrorActionPreference = 'Stop'
 $LibreOfficeDir = 'C:\Program Files\LibreOffice\program'

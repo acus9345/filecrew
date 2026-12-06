@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- PDF forms: files whose cross-reference is a stream (PDF 1.5 and later), with fields and objects inside object streams (`/Type /ObjStm`), and hybrid files (`/XRefStm`, as Word writes) can be read and filled. Before, they were refused or, for hybrid files, could only be read. An update to a file whose newest cross-reference section is a stream ends in a cross-reference stream (not compressed, with `/Prev`, `/Size`, `/Root`, `/Info` and `/ID`); an object that was inside an object stream is written out again as a plain object. A hybrid or classic file still gets a classic table. Streams must be unfiltered or FlateDecode with a PNG predictor; other filters are refused, as are encryption and streams that inflate to more than 32 MiB (96 MiB in all).
+- `.odp` (OpenDocument presentations): the pptx refs and ops (`sl2`, `sl2.sh3`, `sl3.sh2.r2.c3`, `sl2.notes`; `replace`, `set`, `sub`, `insert`, `delete`). Read from decks saved by LibreOffice Impress and PowerPoint. Only `content.xml` changes. Hidden slides are flagged, a field prints as `‹#›`, and charts, objects, pictures and groups are read only. An empty placeholder (text frame, table cell, LibreOffice's empty notes frame) can be filled. Covered and repeated table cells, text shapes that an animation targets, and paragraphs holding a field are refused as in pptx. Flat `.fodp` and template `.otp` files are refused.
+
 ### Changed
 
 - xlsx, ods: a date (`2025-12-05`) or percentage (`41%`) set in a cell with no style of its own (and no row or column style) is accepted when the nearest cell above it in the same column, within the next 20 non-empty rows, is formatted as a date or a percentage, like Excel's "extend list formats". The cell takes that cell's style (`s`, or `table:style-name` in ods; no style is added or edited) and the reply says `· s1.F4 took the date format of s1.F3`. With no such cell above, the value is refused as before. In ods the target must show as General.

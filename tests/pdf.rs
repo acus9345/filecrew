@@ -439,10 +439,14 @@ fn an_encrypted_pdf_is_refused() {
 
 #[test]
 fn a_pdf_without_a_form_has_no_fields_to_fill() {
-    // Word writes a hybrid file (classic table plus object streams); it can be
-    // read, and has no AcroForm.
+    // Word writes a hybrid file (classic table, `/XRefStm`, object streams); it
+    // is read through the stream (the page tree is in an object stream), and
+    // has no AcroForm.
     let tree = filecrew::see(Path::new(PLAIN), &SeeOpts::default()).unwrap();
     assert!(tree.starts_with("plain.pdf pdf ") && tree.ends_with(", 0 form fields"), "{tree}");
+    assert!(!tree.contains("unknown page count"), "{tree}");
+    let bytes = std::fs::read(PLAIN).unwrap();
+    assert!(bytes.windows(8).any(|w| w == b"/XRefStm") && bytes.windows(7).any(|w| w == b"/ObjStm"), "plain.pdf is no longer a Word hybrid");
     assert_eq!(tree.lines().count(), 1);
     assert_unchanged_on_error(PLAIN, "set f1 x", "no form fields");
     assert_unchanged_on_error(PLAIN, "replace p1 x", "page text editing is not supported");
@@ -553,6 +557,273 @@ fn a_read_only_file_is_refused() {
     assert!(err.to_string().contains("is read-only"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     no_temp_files(dir.path());
+}
+
+// ---- the fixture rewritten with a cross-reference stream ----
+//
+// No program on this machine writes a PDF with a cross-reference stream and
+// form fields (LibreOffice writes classic tables; Word's export is a hybrid
+// file without fields), so the files below are `form.pdf` rewritten here: its
+// non-stream objects (the fields, widgets, catalog) go into one object
+// stream, the streams stay where they are, and the classic table becomes a
+// cross-reference stream or, for a hybrid file, a table plus `/XRefStm`.
+
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Stream,
+    StreamDeflated,
+    Hybrid,
+}
+
+const LAYOUTS: [Layout; 3] = [Layout::Stream, Layout::StreamDeflated, Layout::Hybrid];
+
+fn zlib(b: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(b).unwrap();
+    e.finish().unwrap()
+}
+
+/// `/W [1 4 2]` row.
+fn xrow(kind: u8, a: usize, b: usize) -> [u8; 7] {
+    let (a, b) = ((a as u32).to_be_bytes(), (b as u16).to_be_bytes());
+    [kind, a[0], a[1], a[2], a[3], b[0], b[1]]
+}
+
+fn rewrite(classic: &[u8], layout: Layout) -> Vec<u8> {
+    let rev = Rev::last(classic);
+    let head_end = *rev.entries.values().min().unwrap();
+    let mut out = classic[..head_end].to_vec();
+    let max = *rev.entries.keys().max().unwrap();
+    let mut slots: std::collections::BTreeMap<u32, [u8; 7]> = Default::default();
+    let mut packed: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (&n, &off) in &rev.entries {
+        let end = off + classic[off..].windows(6).position(|w| w == b"endobj").unwrap() + 6;
+        let raw = &classic[off..end];
+        let is_stream = raw.windows(6).enumerate().any(|(i, w)| w == b"stream" && i > 0 && raw[i - 1] != b'd');
+        if is_stream {
+            slots.insert(n, xrow(1, out.len(), 0));
+            out.extend_from_slice(raw);
+            out.push(b'\n');
+        } else {
+            let at = raw.windows(3).position(|w| w == b"obj").unwrap() + 3;
+            packed.push((n, raw[at..raw.len() - 6].trim_ascii().to_vec()));
+        }
+    }
+    // One object stream holds every other object.
+    let (stm, xnum) = (max + 1, max + 2);
+    let (mut head, mut body) = (String::new(), Vec::new());
+    for (n, text) in &packed {
+        head.push_str(&format!("{n} {} ", body.len()));
+        body.extend_from_slice(text);
+        body.push(b'\n');
+    }
+    let first = head.len() + 1;
+    let data = [format!("{head}\n").into_bytes(), body].concat();
+    let deflate = !matches!(layout, Layout::Stream);
+    let (filter, bytes) = if deflate { ("/Filter/FlateDecode", zlib(&data)) } else { ("", data) };
+    slots.insert(stm, xrow(1, out.len(), 0));
+    for (i, (n, _)) in packed.iter().enumerate() {
+        slots.insert(*n, xrow(2, stm as usize, i));
+    }
+    out.extend(format!("{stm} 0 obj\n<</Type/ObjStm/N {}/First {first}{filter}/Length {}>>\nstream\n", packed.len(), bytes.len()).bytes());
+    out.extend(&bytes);
+    out.extend(b"\nendstream\nendobj\n");
+
+    let size = xnum + 1;
+    let keys: String = ["Root", "Info", "ID"].iter().filter_map(|k| rev.trailer_key(k).map(|v| format!("/{k} {v}"))).collect();
+    let at = out.len();
+    let xref_obj = |out: &mut Vec<u8>, index: &str, rows: Vec<u8>, trailer: &str, predict: bool| {
+        let (filter, bytes) = if deflate {
+            let raw = if predict {
+                let mut p = Vec::new();
+                let mut prev = [0u8; 7];
+                for r in rows.chunks(7) {
+                    p.push(2);
+                    p.extend(r.iter().zip(&prev).map(|(c, q)| c.wrapping_sub(*q)));
+                    prev.copy_from_slice(r);
+                }
+                p
+            } else {
+                rows
+            };
+            let parms = if predict { "/DecodeParms<</Predictor 12/Columns 7>>" } else { "" };
+            (format!("/Filter/FlateDecode{parms}"), zlib(&raw))
+        } else {
+            (String::new(), rows)
+        };
+        out.extend(format!("{xnum} 0 obj\n<</Type/XRef/Size {size}/W[1 4 2]{index}{trailer}{filter}/Length {}>>\nstream\n", bytes.len()).bytes());
+        out.extend(&bytes);
+        out.extend(b"\nendstream\nendobj\n");
+    };
+    if let Layout::Hybrid = layout {
+        let listed: Vec<u32> = packed.iter().map(|p| p.0).collect();
+        let mut index = String::new();
+        let mut i = 0;
+        while i < listed.len() {
+            let mut j = i + 1;
+            while j < listed.len() && listed[j] == listed[j - 1] + 1 {
+                j += 1;
+            }
+            index.push_str(&format!("{} {} ", listed[i], j - i));
+            i = j;
+        }
+        let rows = listed.iter().flat_map(|n| slots[n]).collect();
+        xref_obj(&mut out, &format!("/Index[{}]", index.trim_end()), rows, "", false);
+        let table = out.len();
+        out.extend(format!("xref\n0 {size}\n").bytes());
+        for n in 0..size {
+            let s = if n == xnum { Some(xrow(1, at, 0)) } else { slots.get(&n).copied().filter(|s| s[0] == 1) };
+            match s {
+                Some(s) => out.extend(format!("{:010} 00000 n \n", u32::from_be_bytes([s[1], s[2], s[3], s[4]])).bytes()),
+                None if n == 0 => out.extend(b"0000000000 65535 f \n"),
+                None => out.extend(b"0000000000 00000 f \n"),
+            }
+        }
+        out.extend(format!("trailer\n<</Size {size}{keys}/XRefStm {at}>>\nstartxref\n{table}\n%%EOF\n").bytes());
+    } else {
+        slots.insert(xnum, xrow(1, at, 0));
+        let rows: Vec<u8> = (0..size).flat_map(|n| slots.get(&n).copied().unwrap_or(if n == 0 { xrow(0, 0, 65535) } else { xrow(0, 0, 0) })).collect();
+        xref_obj(&mut out, "", rows, &keys, true);
+        out.extend(format!("startxref\n{at}\n%%EOF\n").bytes());
+    }
+    out
+}
+
+/// `form.pdf` rewritten as `layout`, saved as `form.pdf` in a fresh folder.
+fn rewritten(layout: Layout) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("form.pdf");
+    std::fs::write(&path, rewrite(&std::fs::read(FORM).unwrap(), layout)).unwrap();
+    (dir, path)
+}
+
+/// The last `startxref` of a file.
+fn last_startxref(b: &[u8]) -> usize {
+    let at = b.windows(9).rposition(|w| w == b"startxref").unwrap();
+    str_of(&b[at + 9..]).split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_rewritten_fixtures_read_like_the_original() {
+    for layout in LAYOUTS {
+        let (_dir, path) = rewritten(layout);
+        let b = std::fs::read(&path).unwrap();
+        assert!(b.windows(8).any(|w| w == b"/ObjStm/"), "{layout:?} has an object stream");
+        assert_eq!(b.windows(6).any(|w| w == b"\nxref\n"), matches!(layout, Layout::Hybrid), "{layout:?}");
+        assert_eq!(common::see_full(&path), TREE, "{layout:?}");
+        let zoom = filecrew::see(&path, &SeeOpts { focus: Some("country".into()), ..Default::default() }).unwrap();
+        assert_eq!(zoom.lines().next().unwrap(), TREE[4], "{layout:?}");
+    }
+}
+
+#[test]
+fn a_cross_reference_stream_file_is_updated_with_a_stream() {
+    for layout in [Layout::Stream, Layout::StreamDeflated] {
+        let (dir, path) = rewritten(layout);
+        let before = std::fs::read(&path).unwrap();
+        let reply = filecrew::run_do(&path, "set f1 Grace; set agree on; set country Sweden; set f5 pro; set f2 'one\\ntwo'", &save()).unwrap();
+        assert!(reply.contains("~ f1 \"Grace\""), "{reply}");
+        no_temp_files(dir.path());
+        let after = std::fs::read(&path).unwrap();
+        assert!(after[..before.len()] == before[..], "{layout:?}: the original bytes changed");
+        let new = &after[before.len()..];
+        let text = str_of(new);
+        assert!(text.contains("/Type/XRef") && !text.contains("trailer") && !text.contains("\nxref\n"), "{layout:?}: {text}");
+        assert!(text.contains(&format!("/Prev {}", last_startxref(&before))), "{layout:?}: {text}");
+        // /Root, /Info and /ID are copied raw from the old stream's dictionary.
+        let old_dict = str_of(&before[before.windows(10).rposition(|w| w == b"/Type/XRef").unwrap()..]);
+        for key in ["/Root ", "/Info ", "/ID "] {
+            let copy = |d: &str| d[d.find(key).unwrap() + key.len()..].split("/Length").next().unwrap().to_string();
+            let (old_v, new_v) = (copy(&old_dict), text.split(key).nth(1).unwrap().to_string());
+            assert!(new_v.starts_with(old_v.split('/').next().unwrap().trim_end()), "{layout:?} {key}: {old_v} / {new_v}");
+        }
+        let x = last_startxref(&after);
+        assert!(x >= before.len() && str_of(&after[x..x + 30]).contains(" 0 obj\n<</Type/XRef"), "startxref");
+        assert_eq!(
+            common::see_full(&path),
+            [
+                TREE[0],
+                "f1 text name \"Grace\"",
+                "f2 text notes \"one\\ntwo\" multiline",
+                "f3 check agree on",
+                "f4 choice country \"Sweden\" [Norway|Sweden|Denmark]",
+                "f5 radio plan \"pro\" [basic|pro]",
+                TREE[6],
+            ],
+            "{layout:?}"
+        );
+        // Two more saves chain on.
+        filecrew::run_do(&path, "set f1 Alan", &save()).unwrap();
+        let two = std::fs::read(&path).unwrap();
+        assert!(two[..after.len()] == after[..]);
+        assert!(str_of(&two[after.len()..]).contains(&format!("/Prev {x}")));
+        filecrew::run_do(&path, "clear f1; set f3 off", &save()).unwrap();
+        let three = std::fs::read(&path).unwrap();
+        assert!(str_of(&three[two.len()..]).contains(&format!("/Prev {}", last_startxref(&two))));
+        assert_eq!(common::see_full(&path)[1], "f1 text name \"\"");
+        assert_eq!(common::see_full(&path)[3], "f3 check agree off");
+        // A rejected op leaves the file as it was.
+        assert_unchanged_on_error(path.to_str().unwrap(), "set f6 x", "read-only");
+    }
+}
+
+#[test]
+fn a_hybrid_file_is_updated_with_a_classic_section() {
+    let (dir, path) = rewritten(Layout::Hybrid);
+    let before = std::fs::read(&path).unwrap();
+    filecrew::run_do(&path, "set f1 Grace; set f5 pro", &save()).unwrap();
+    no_temp_files(dir.path());
+    let after = std::fs::read(&path).unwrap();
+    assert!(after[..before.len()] == before[..]);
+    let text = str_of(&after[before.len()..]);
+    assert!(text.contains("\nxref\n") && text.contains("trailer") && !text.contains("/Type/XRef"), "{text}");
+    assert!(text.contains(&format!("/Prev {}", last_startxref(&before))), "{text}");
+    let tree = common::see_full(&path);
+    assert_eq!(tree[1], "f1 text name \"Grace\"");
+    assert_eq!(tree[5], "f5 radio plan \"pro\" [basic|pro]");
+}
+
+#[test]
+fn a_dry_run_on_a_stream_file_changes_nothing() {
+    let (_dir, path) = rewritten(Layout::StreamDeflated);
+    let before = std::fs::read(&path).unwrap();
+    let r = filecrew::run_do(&path, "set f1 Grace", &DoOpts { dry: true, out: None }).unwrap();
+    assert_eq!(r, "~ f1 \"Grace\"\ndry run: nothing saved");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// Damaged copies of the rewritten files are errors or clean edits, never panics.
+#[test]
+fn damaged_stream_copies_never_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.pdf");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let ops = "set f1 Grace; set agree on; set country Sweden; set plan pro";
+    for layout in LAYOUTS {
+        let original = rewrite(&std::fs::read(FORM).unwrap(), layout);
+        for round in 0..300 {
+            let mut bytes = original.clone();
+            if round % 5 == 0 {
+                bytes.truncate((next() % bytes.len() as u64) as usize);
+            } else {
+                for _ in 0..1 + next() % 3 {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes[at] = next() as u8;
+                }
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let _ = filecrew::see(&path, &SeeOpts { full: true, ..Default::default() });
+            let _ = filecrew::run_do(&path, ops, &DoOpts { dry: true, out: None });
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "a dry run changed the file");
+        }
+    }
 }
 
 // ---- the Windows PDF reader ----

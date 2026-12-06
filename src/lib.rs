@@ -7,6 +7,7 @@
 pub mod docx;
 pub mod mcp;
 pub mod odf;
+pub mod odp;
 pub mod ods;
 pub mod odt;
 pub mod pdf;
@@ -32,11 +33,13 @@ pub enum Format {
     Pptx,
     Odt,
     Ods,
+    Odp,
     Pdf,
 }
 
 impl Format {
-    pub const ALL: [Format; 6] = [Format::Docx, Format::Xlsx, Format::Pptx, Format::Odt, Format::Ods, Format::Pdf];
+    pub const ALL: [Format; 7] =
+        [Format::Docx, Format::Xlsx, Format::Pptx, Format::Odt, Format::Ods, Format::Odp, Format::Pdf];
 
     /// The file extension, lower case, no dot. It is also the key in [`SUPPORTED`].
     pub fn ext(self) -> &'static str {
@@ -46,6 +49,7 @@ impl Format {
             Format::Pptx => "pptx",
             Format::Odt => "odt",
             Format::Ods => "ods",
+            Format::Odp => "odp",
             Format::Pdf => "pdf",
         }
     }
@@ -71,6 +75,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("pptx", "PowerPoint decks: slides, shapes, tables, speaker notes, text edits"),
     ("odt", "OpenDocument text: paragraphs, tables, images (read), text edits"),
     ("ods", "OpenDocument spreadsheets: sheets, cells, formulas, cell edits"),
+    ("odp", "OpenDocument presentations: slides, shapes, tables, speaker notes, text edits"),
     ("pdf", "PDF forms: fields (read), fill text, check boxes, radios and choices"),
 ];
 
@@ -109,7 +114,7 @@ pub fn detect(path: &Path) -> Result<Format> {
         return if fmt.is_supported() { Ok(fmt) } else { Err(planned_error(&ext)) };
     }
     match ext.as_str() {
-        "odp" | "pages" | "numbers" | "key" => Err(planned_error(&ext)),
+        "pages" | "numbers" | "key" => Err(planned_error(&ext)),
         "docm" | "xlsm" | "pptm" | "dotx" | "xltx" => bail!(
             ".{ext} is not supported yet (only {} have round-trip tests)",
             supported_and()
@@ -131,7 +136,7 @@ impl Default for SeeOpts {
 }
 
 /// Print a compact tree of the file. ZIP-based formats (docx, xlsx, pptx,
-/// odt, ods) are opened as a [`pkg::Package`] and read by their module's
+/// odt, ods, odp) are opened as a [`pkg::Package`] and read by their module's
 /// `see(&Package, name, opts)`; PDF is not a package, so it gets the raw
 /// bytes: `pdf::see(&[u8], name, opts)`.
 pub fn see(path: &Path, opts: &SeeOpts) -> Result<String> {
@@ -149,6 +154,7 @@ fn see_as(fmt: Format, path: &Path, opts: &SeeOpts) -> Result<String> {
         Format::Pptx => pptx::see(&open()?, &name, opts),
         Format::Odt => odt::see(&open()?, &name, opts),
         Format::Ods => ods::see(&open()?, &name, opts),
+        Format::Odp => odp::see(&open()?, &name, opts),
         Format::Pdf => pdf::see(&pkg::read_file(path)?, &name, opts),
     }
 }
@@ -165,7 +171,7 @@ pub struct Plan {
     pub changes: pkg::Changes,
 }
 
-/// Plan a batch on a ZIP-based format (docx, xlsx, pptx, odt, ods) through
+/// Plan a batch on a ZIP-based format (docx, xlsx, pptx, odt, ods, odp) through
 /// that module's `plan(&Package, &[Op]) -> Result<Plan>`. Nothing is written.
 /// PDF is not a package: it is planned by `pdf::plan` on the raw bytes, which
 /// `run_do` calls itself, so passing `Format::Pdf` here is an error.
@@ -177,6 +183,7 @@ pub fn plan(pkg: &pkg::Package, fmt: Format, script: &str) -> Result<Plan> {
         Format::Pptx => pptx::plan(pkg, &ops),
         Format::Odt => odt::plan(pkg, &ops),
         Format::Ods => ods::plan(pkg, &ops),
+        Format::Odp => odp::plan(pkg, &ops),
         Format::Pdf => bail!("internal error: a PDF is not a package; use pdf::plan on its bytes"),
     }
 }
@@ -503,7 +510,7 @@ mod tests {
         let list = supported_list();
         for (name, want) in [
             ("deck.key", format!(".key is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
-            ("a.odp", format!(".odp is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
+            ("a.pages", format!(".pages is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
             ("a.docm", format!(".docm is not supported yet (only {} have round-trip tests)", supported_and())),
             ("a.pptm", format!(".pptm is not supported yet (only {} have round-trip tests)", supported_and())),
             ("a.txt", format!("unsupported file type '.txt'. Supported: {list}")),
@@ -532,7 +539,7 @@ mod tests {
         let raw = dir.path().join("raw.bin");
         std::fs::write(&raw, b"%PDF-1.4 not a zip").unwrap();
         let opts = DoOpts { dry: true, out: None };
-        for fmt in [Format::Pptx, Format::Odt, Format::Ods, Format::Pdf] {
+        for fmt in [Format::Pptx, Format::Odt, Format::Ods, Format::Odp, Format::Pdf] {
             if fmt.is_supported() {
                 continue;
             }

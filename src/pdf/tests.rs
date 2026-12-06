@@ -20,7 +20,8 @@ struct Doc<'a> {
 }
 
 impl Doc<'_> {
-    fn build(&self) -> Vec<u8> {
+    /// Every object of the document, in number order of the list.
+    fn objects(&self) -> Vec<(u32, String)> {
         let catalog = format!(
             "<</Type/Catalog/Pages 2 0 R{}/AcroForm<</Fields[{}]/DR<</Font<</Helv 5 0 R>>>>/DA(/Helv 10 Tf 0 g){}>>>>",
             self.catalog, self.top, self.acro
@@ -34,6 +35,11 @@ impl Doc<'_> {
             (7, STREAM.into()),
         ];
         objs.extend(self.objs.iter().map(|(n, b)| (*n, b.to_string())));
+        objs
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let objs = self.objects();
         let max = objs.iter().map(|o| o.0).max().unwrap_or(0);
         let mut b = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offs = vec![None; max as usize + 1];
@@ -384,22 +390,29 @@ fn file_level_refusals() {
 }
 
 #[test]
-fn hybrid_files_can_be_read_not_edited() {
+fn a_bad_xrefstm_is_refused() {
+    // /XRefStm is a byte offset of a cross-reference stream, not a reference.
     let b = Doc { top: "10 0 R", objs: vec![T1], trailer: "/XRefStm 7 0 R", ..Default::default() }.build();
-    assert_eq!(see_all(&b)[1], "f1 text name \"Ada\"");
-    assert!(fail(&b, "set name Grace").contains("compressed object streams"));
-    // An object that only the stream lists is reported, not guessed at.
-    let s = replace(&b, "/Fields[10 0 R]", "/Fields[40 0 R]");
-    let e = see(&s, "h.pdf", &SeeOpts::default()).unwrap_err().to_string();
-    assert!(e.contains("compressed object stream"), "{e}");
+    let e = see(&b, "h.pdf", &SeeOpts::default()).unwrap_err().to_string();
+    assert!(e.contains("/XRefStm"), "{e}");
+    assert!(fail(&b, "set name Grace").contains("/XRefStm"));
+    // An offset that is not a cross-reference stream.
+    let b = Doc { top: "10 0 R", objs: vec![T1], trailer: "/XRefStm 9", ..Default::default() }.build();
+    assert!(see(&b, "h.pdf", &SeeOpts::default()).is_err());
 }
 
 #[test]
-fn encrypted_and_stream_xref_files_are_refused_by_see_and_do() {
+fn encrypted_files_are_refused_by_see_and_do() {
     let b = Doc { top: "10 0 R", objs: vec![T1], trailer: "/Encrypt 7 0 R", ..Default::default() }.build();
     let e = see(&b, "e.pdf", &SeeOpts::default()).unwrap_err().to_string();
     assert!(e.contains("encrypted"), "{e}");
     assert!(fail(&b, "set name x").contains("encrypted"));
+    // Also when the cross-reference is a stream or a hybrid.
+    for p in [Pack::default(), Pack { hybrid: true, ..Default::default() }] {
+        let b = Doc { top: "10 0 R", objs: vec![T1], trailer: "/Encrypt 7 0 R", ..Default::default() }.build_stream(p);
+        assert!(see(&b, "e.pdf", &SeeOpts::default()).unwrap_err().to_string().contains("encrypted"));
+        assert!(fail(&b, "set name x").contains("encrypted"));
+    }
 }
 
 #[test]
@@ -903,4 +916,677 @@ fn a_choice_matches_ignoring_case_except_where_that_would_guess() {
     assert_eq!(see_all(&out)[3], "f3 choice t \"Red\" [Red|RED|Blue]");
     let e = fail(&b, "set t red");
     assert!(e.contains("fits more than one option [Red|RED]") && e.contains("exact spelling"), "{e}");
+}
+
+// ---- cross-reference streams, object streams and hybrid files ----
+//
+// No program on the machine that made the fixtures writes a PDF with both a
+// cross-reference stream and form fields (LibreOffice writes classic tables;
+// Word's export is a hybrid file without fields), so these files are built
+// here: the same documents as `Doc::build`, with the non-stream objects
+// packed into object streams and the table replaced by a cross-reference
+// stream, or, for a hybrid file, a classic table that lists the packed
+// objects as free plus a stream that says where they are.
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// The PNG "Up" predictor over rows of `width` bytes.
+fn predict_up(data: &[u8], width: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev = vec![0u8; width];
+    for row in data.chunks(width) {
+        out.push(2);
+        out.extend(row.iter().zip(&prev).map(|(c, p)| c.wrapping_sub(*p)));
+        prev = row.to_vec();
+    }
+    out
+}
+
+/// One `/W [1 4 2]` row.
+fn xrow(kind: u8, a: usize, b: usize) -> [u8; 7] {
+    let (a, b) = ((a as u32).to_be_bytes(), (b as u16).to_be_bytes());
+    [kind, a[0], a[1], a[2], a[3], b[0], b[1]]
+}
+
+type Slots = BTreeMap<u32, [u8; 7]>;
+
+#[derive(Clone, Copy, Default)]
+struct Pack {
+    /// Deflate the object streams and the cross-reference stream.
+    flate: bool,
+    /// PNG "Up" predictor on the cross-reference stream (with `flate`).
+    predictor: bool,
+    /// A classic table plus `/XRefStm`, as Word writes.
+    hybrid: bool,
+    /// One object stream per object instead of one for all.
+    per_object: bool,
+    /// Spaces after the last object of each object stream: a bomb when deflated.
+    pad: usize,
+    /// Zero bytes after the cross-reference stream's rows (a multiple of 7 with a predictor).
+    pad_xref: usize,
+    /// First row's predictor tag replaced by a bad one.
+    bad_tag: bool,
+    /// Each object stream's `/Length` is an indirect object (numbered after the streams).
+    indirect_len: bool,
+    /// Rewrites the dictionary text of the cross-reference stream.
+    mangle: Option<fn(&str) -> String>,
+    /// Rewrites the dictionary text of every object stream.
+    mangle_stm: Option<fn(&str) -> String>,
+    /// Edits the entries before they are written; gets the number of the first object stream.
+    slots: Option<fn(&mut Slots, u32)>,
+}
+
+/// Runs of consecutive numbers, `[first, count]` each.
+fn runs(nums: &[u32]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &n in nums {
+        match out.last_mut() {
+            Some((f, c)) if *f + *c == n => *c += 1,
+            _ => out.push((n, 1)),
+        }
+    }
+    out
+}
+
+impl Doc<'_> {
+    fn build_stream(&self, p: Pack) -> Vec<u8> {
+        let objs = self.objects();
+        let max = objs.iter().map(|o| o.0).max().unwrap_or(0);
+        let mut b = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut slots = Slots::new();
+        let mangle = |d: String| p.mangle.map_or(d.clone(), |f| f(&d));
+        let mangle_stm = |d: String| p.mangle_stm.map_or(d.clone(), |f| f(&d));
+        let (streams, packed): (Vec<_>, Vec<_>) = objs.iter().partition(|(_, body)| body.contains("\nstream\n"));
+        for (n, body) in &streams {
+            slots.insert(*n, xrow(1, b.len(), 0));
+            b.extend(format!("{n} 0 obj\n{body}\nendobj\n").bytes());
+        }
+        let groups: Vec<Vec<&(u32, String)>> =
+            if p.per_object { packed.iter().map(|o| vec![*o]).collect() } else { vec![packed.clone()] };
+        let first_stm = max + 1;
+        let mut next = first_stm;
+        for (gi, g) in groups.iter().enumerate() {
+            let n = next;
+            next += 1;
+            let (mut head, mut body) = (String::new(), String::new());
+            for (num, text) in g.iter().map(|o| (o.0, &o.1)) {
+                head.push_str(&format!("{num} {} ", body.len()));
+                body.push_str(text);
+                body.push('\n');
+            }
+            let first = head.len() + 1;
+            let mut data = format!("{head}\n{body}").into_bytes();
+            data.extend(vec![b' '; p.pad]);
+            let (filter, bytes) = if p.flate { ("/Filter/FlateDecode", zlib(&data)) } else { ("", data) };
+            slots.insert(n, xrow(1, b.len(), 0));
+            for (i, o) in g.iter().enumerate() {
+                slots.insert(o.0, xrow(2, n as usize, i));
+            }
+            // Length objects are numbered after the object streams.
+            let lnum = first_stm + groups.len() as u32 + gi as u32;
+            let length = if p.indirect_len { format!("{lnum} 0 R") } else { bytes.len().to_string() };
+            let dict = mangle_stm(format!("<</Type/ObjStm/N {}/First {first}{filter}/Length {length}>>", g.len()));
+            b.extend(format!("{n} 0 obj\n{dict}\nstream\n").bytes());
+            b.extend(&bytes);
+            b.extend(b"\nendstream\nendobj\n");
+            if p.indirect_len {
+                slots.insert(lnum, xrow(1, b.len(), 0));
+                b.extend(format!("{lnum} 0 obj\n{}\nendobj\n", bytes.len()).bytes());
+            }
+        }
+        if p.indirect_len {
+            next += groups.len() as u32;
+        }
+        let (xnum, packed_nums): (u32, Vec<u32>) = (next, packed.iter().map(|o| o.0).collect());
+        let size = xnum + 1;
+        if let Some(f) = p.slots {
+            f(&mut slots, first_stm);
+        }
+        // The cross-reference stream object `xnum`, with `rows` as its data.
+        let stream_obj = |b: &mut Vec<u8>, index: &str, rows: Vec<u8>, keys: &str| {
+            let mut data = rows;
+            let pad = if p.predictor { p.pad_xref.div_ceil(7) * 7 } else { p.pad_xref };
+            data.extend(vec![0u8; pad]);
+            let (filter, bytes) = if p.flate {
+                let raw = if p.predictor { predict_up(&data, 7) } else { data };
+                let mut raw = raw;
+                if p.bad_tag {
+                    raw[0] = 9;
+                }
+                let parms = if p.predictor { "/DecodeParms<</Predictor 12/Columns 7>>" } else { "" };
+                (format!("/Filter/FlateDecode{parms}"), zlib(&raw))
+            } else {
+                (String::new(), data)
+            };
+            let dict = mangle(format!("<</Type/XRef/Size {size}/W[1 4 2]{index}{keys}{filter}/Length {}>>", bytes.len()));
+            b.extend(format!("{xnum} 0 obj\n{dict}\nstream\n").bytes());
+            b.extend(&bytes);
+            b.extend(b"\nendstream\nendobj\n");
+        };
+        let at = b.len();
+        if !p.hybrid {
+            slots.insert(xnum, xrow(1, at, 0));
+            let mut rows = Vec::new();
+            for n in 0..size {
+                rows.extend(slots.get(&n).copied().unwrap_or(if n == 0 { xrow(0, 0, 65535) } else { xrow(0, 0, 0) }));
+            }
+            stream_obj(&mut b, "", rows, &format!("/Root 1 0 R{}", self.trailer));
+            b.extend(format!("startxref\n{at}\n%%EOF\n").bytes());
+            return b;
+        }
+        // Hybrid: the stream lists the packed objects, the table everything else.
+        let listed: Vec<u32> = packed_nums.iter().copied().filter(|n| slots.get(n).is_some_and(|s| s[0] == 2)).collect();
+        let index: String = runs(&listed).iter().map(|(f, c)| format!("{f} {c} ")).collect();
+        let rows: Vec<u8> = listed.iter().flat_map(|n| slots[n]).collect();
+        stream_obj(&mut b, &format!("/Index[{}]", index.trim_end()), rows, "");
+        let table = b.len();
+        b.extend(format!("xref\n0 {size}\n").bytes());
+        for n in 0..size {
+            let s = if n == xnum { Some(xrow(1, at, 0)) } else { slots.get(&n).copied().filter(|s| s[0] == 1) };
+            match s {
+                Some(s) => {
+                    let off = u32::from_be_bytes([s[1], s[2], s[3], s[4]]);
+                    b.extend(format!("{off:010} 00000 n \n").bytes());
+                }
+                None if n == 0 => b.extend(b"0000000000 65535 f \n"),
+                None => b.extend(b"0000000000 00000 f \n"),
+            }
+        }
+        b.extend(format!("trailer\n<</Size {size}/Root 1 0 R{}/XRefStm {at}>>\nstartxref\n{table}\n%%EOF\n", self.trailer).bytes());
+        b
+    }
+}
+
+const CHECK: &str = "<</Type/Annot/Subtype/Widget/FT/Btn/T(agree)/Rect[0 0 10 10]/V/Off/AS/Off/AP<</N<</Yes 6 0 R/Off 7 0 R>>>>>>";
+const COMBO: &str = "<</Type/Annot/Subtype/Widget/FT/Ch/T(country)/Ff 131072/Rect[10 10 110 30]/Opt[(Norway)(Sweden)]/V(Norway)/DA(/Helv 8 Tf 0 g)>>";
+const RADIO: &str = "<</FT/Btn/Ff 49152/T(plan)/Kids[14 0 R 15 0 R]/V/basic>>";
+const KID1: &str = "<</Parent 13 0 R/Subtype/Widget/Rect[0 20 10 30]/AS/basic/AP<</N<</basic 6 0 R/Off 7 0 R>>>>>>";
+const KID2: &str = "<</Parent 13 0 R/Subtype/Widget/Rect[0 40 10 50]/AS/Off/AP<</N<</pro 6 0 R/Off 7 0 R>>>>>>";
+
+/// A text field, a check box, a drop-down and a radio group.
+fn form_doc() -> Doc<'static> {
+    Doc {
+        top: "10 0 R 11 0 R 12 0 R 13 0 R",
+        objs: vec![T1, (11, CHECK), (12, COMBO), (13, RADIO), (14, KID1), (15, KID2)],
+        trailer: "/ID[<AA><BB>]/Info 3 0 R",
+        ..Default::default()
+    }
+}
+
+const FORM_TREE: [&str; 5] = [
+    "t.pdf pdf 1 page, 4 form fields",
+    "f1 text name \"Ada\"",
+    "f2 check agree off",
+    "f3 choice country \"Norway\" [Norway|Sweden]",
+    "f4 radio plan \"basic\" [basic|pro]",
+];
+
+const EDITS: &str = "set name Grace; set agree on; set country Sweden; set plan pro";
+
+fn layouts() -> Vec<(&'static str, Pack)> {
+    vec![
+        ("stream", Pack::default()),
+        ("stream, deflated", Pack { flate: true, ..Default::default() }),
+        ("stream, deflated + predictor", Pack { flate: true, predictor: true, ..Default::default() }),
+        ("one object stream each", Pack { flate: true, per_object: true, ..Default::default() }),
+        ("hybrid", Pack { hybrid: true, ..Default::default() }),
+        ("hybrid, deflated", Pack { hybrid: true, flate: true, ..Default::default() }),
+    ]
+}
+
+fn startxref(b: &[u8]) -> usize {
+    let s = String::from_utf8_lossy(&b[b.len().saturating_sub(64)..]).into_owned();
+    s[s.rfind("startxref\n").unwrap() + 10..].lines().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn every_layout_reads_like_the_classic_file() {
+    assert_eq!(see_all(&form_doc().build()), FORM_TREE);
+    for (name, p) in layouts() {
+        let b = form_doc().build_stream(p);
+        assert_eq!(see_all(&b), FORM_TREE, "{name}");
+        let f = File::open(&b).unwrap();
+        assert_eq!(f.last_stream, !p.hybrid, "{name}");
+        // The catalog is in an object stream: it still reads.
+        assert!(f.get(1).unwrap().dict().unwrap().get("AcroForm").is_some(), "{name}");
+        assert!(f.get(1).unwrap().src.is_some(), "{name}");
+        assert!(f.get(6).unwrap().src.is_none(), "{name}: streams stay where they were");
+        assert!(f.get(9).is_err() && f.get(0).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_stream_file_is_edited_with_a_stream_update() {
+    for (name, p) in layouts().into_iter().filter(|(_, p)| !p.hybrid) {
+        let b = form_doc().build_stream(p);
+        let old_size = File::open(&b).unwrap().next_num;
+        let (lines, out) = run(&b, EDITS).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(lines, ["~ f1 \"Grace\"", "~ f2 on", "~ f3 \"Sweden\"", "~ f4 \"pro\""], "{name}");
+        assert!(out.starts_with(&b), "{name}: the original is not a prefix");
+        let new = appended(&b, &out);
+        // A cross-reference stream, never a classic table or trailer.
+        assert!(new.contains("/Type/XRef") && new.contains(&format!("/Prev {}", startxref(&b))), "{name}: {new}");
+        assert!(!new.contains("\nxref\n") && !new.contains("trailer"), "{name}: {new}");
+        assert!(new.contains("/Root 1 0 R/Info 3 0 R/ID [<AA><BB>]"), "{name}: {new}");
+        assert!(new.contains("/W[1 2 2]"), "{name}: small offsets use narrow fields: {new}");
+        assert!(new.ends_with("%%EOF\n"), "{name}");
+        // startxref names the new stream object, which takes the number after the new appearances.
+        let x = startxref(&out);
+        let f = File::open(&out).unwrap();
+        let xnum = f.next_num - 1;
+        assert!(x >= b.len() && out[x..].starts_with(format!("{xnum} 0 obj\n<</Type/XRef/Size {}/", xnum + 1).as_bytes()), "{name}");
+        assert!(f.last_stream && f.startxref == x, "{name}");
+        assert!(xnum > old_size, "{name}: the new appearances come first");
+        // Edited objects that were packed are plain now; the others still are packed.
+        for n in [10, 11, 12, 13, 14, 15] {
+            assert!(f.get(n).unwrap().src.is_none(), "{name}: object {n} was edited and is re-emitted plain");
+        }
+        assert!(f.get(1).unwrap().src.is_some() && f.get(2).unwrap().src.is_some(), "{name}: untouched objects stay packed");
+        assert_eq!(see_all(&out), ["t.pdf pdf 1 page, 4 form fields", "f1 text name \"Grace\"", "f2 check agree on", "f3 choice country \"Sweden\" [Norway|Sweden]", "f4 radio plan \"pro\" [basic|pro]"], "{name}");
+        // The new appearance objects number from the old /Size.
+        assert!(f.next_num > old_size, "{name}");
+    }
+}
+
+#[test]
+fn the_xref_stream_field_widths_follow_the_offsets() {
+    // Offsets over 65,535 need 3 bytes.
+    let big = format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(big)/Rect[0 0 10 10]/V({})>>", "x".repeat(70_000));
+    let b = Doc { top: "10 0 R", objs: vec![(10, &big)], ..Default::default() }.build_stream(Pack::default());
+    let (_, out) = run(&b, "set big y").unwrap();
+    let new = appended(&b, &out);
+    assert!(new.contains("/W[1 3 2]"), "{}", &new[..200.min(new.len())]);
+    assert_eq!(see_all(&out)[1], "f1 text big \"y\"");
+}
+
+#[test]
+fn two_saves_chain_through_cross_reference_streams() {
+    let b = form_doc().build_stream(Pack { flate: true, predictor: true, ..Default::default() });
+    let (_, one) = run(&b, "set name Grace; set agree on").unwrap();
+    let (_, two) = run(&one, "set name Alan; set plan pro").unwrap();
+    let (_, three) = run(&two, "clear name; set country Sweden").unwrap();
+    assert!(three.starts_with(&two) && two.starts_with(&one) && one.starts_with(&b));
+    // Each section chains to the one the file named before.
+    assert!(appended(&b, &one).contains(&format!("/Prev {}", startxref(&b))));
+    assert!(appended(&one, &two).contains(&format!("/Prev {}", startxref(&one))));
+    assert!(appended(&two, &three).contains(&format!("/Prev {}", startxref(&two))));
+    assert!(!appended(&one, &three).contains("trailer"));
+    assert_eq!(
+        see_all(&three),
+        [
+            "t.pdf pdf 1 page, 4 form fields",
+            "f1 text name \"\"",
+            "f2 check agree on",
+            "f3 choice country \"Sweden\" [Norway|Sweden]",
+            "f4 radio plan \"pro\" [basic|pro]"
+        ]
+    );
+    // Object numbers don't collide: each save's new objects and stream come after the last /Size.
+    assert!(File::open(&three).unwrap().next_num > File::open(&two).unwrap().next_num);
+}
+
+#[test]
+fn a_hybrid_file_is_edited_with_a_classic_update() {
+    for p in [Pack { hybrid: true, ..Default::default() }, Pack { hybrid: true, flate: true, ..Default::default() }] {
+        let b = form_doc().build_stream(p);
+        let (_, out) = run(&b, EDITS).unwrap();
+        assert!(out.starts_with(&b));
+        let new = appended(&b, &out);
+        // The newest section of the file is a classic table, so the update is one too.
+        assert!(new.contains("\nxref\n") && new.contains("trailer") && !new.contains("/Type/XRef"), "{new}");
+        assert!(new.contains(&format!("/Prev {}", startxref(&b))), "{new}");
+        assert_eq!(see_all(&out)[1..], ["f1 text name \"Grace\"", "f2 check agree on", "f3 choice country \"Sweden\" [Norway|Sweden]", "f4 radio plan \"pro\" [basic|pro]"]);
+        // The classic update lists edited objects that were hidden in object streams as plain ones.
+        let f = File::open(&out).unwrap();
+        assert!(!f.last_stream && f.get(10).unwrap().src.is_none() && f.get(1).unwrap().src.is_some());
+        let (_, again) = run(&out, "set name Alan").unwrap();
+        assert_eq!(see_all(&again)[1], "f1 text name \"Alan\"");
+    }
+}
+
+#[test]
+fn a_classic_update_over_a_stream_file_is_read_and_stays_classic() {
+    let b = form_doc().build_stream(Pack { flate: true, ..Default::default() });
+    // Another tool appends a classic section that rewrites the field.
+    let mut x = b.clone();
+    let at = x.len();
+    x.extend(b"10 0 obj\n<</Type/Annot/Subtype/Widget/FT/Tx/T(name)/Rect[10 10 110 30]/V(Zed)>>\nendobj\n");
+    let table = x.len();
+    let size = File::open(&b).unwrap().next_num;
+    x.extend(format!("xref\n10 1\n{at:010} 00000 n \ntrailer\n<</Size {size}/Root 1 0 R/Prev {}>>\nstartxref\n{table}\n%%EOF\n", startxref(&b)).bytes());
+    assert_eq!(see_all(&x)[1], "f1 text name \"Zed\"");
+    assert_eq!(see_all(&x)[2], "f2 check agree off");
+    let (_, out) = run(&x, "set name Grace").unwrap();
+    let new = appended(&x, &out);
+    assert!(new.contains("\nxref\n") && !new.contains("/Type/XRef"), "{new}");
+    assert_eq!(see_all(&out)[1], "f1 text name \"Grace\"");
+}
+
+#[test]
+fn a_catalog_in_an_object_stream_takes_need_appearances_as_a_plain_object() {
+    let t = "<</Type/Annot/Subtype/Widget/FT/Tx/T(l)/Rect[10 70 110 120]/V(A)>>";
+    let b = Doc { top: "10 0 R", objs: vec![(10, t)], ..Default::default() }.build_stream(Pack { flate: true, ..Default::default() });
+    let (lines, out) = run(&b, "set l 'Ада'").unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("· f1:")), "{lines:?}");
+    let new = appended(&b, &out);
+    assert!(new.starts_with("1 0 obj\n<</Type/Catalog") && new.contains("/NeedAppearances true"), "{new}");
+    let f = File::open(&out).unwrap();
+    assert!(f.get(1).unwrap().src.is_none(), "the catalog is a plain object now");
+    assert_eq!(see_all(&out)[1], "f1 text l \"Ада\"");
+}
+
+#[test]
+fn a_direct_font_in_an_object_stream_is_copied_into_the_appearance() {
+    let font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>";
+    let t = format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(n)/Rect[10 10 110 30]/DR<</Font<</Helv{font}>>>>>>");
+    let b = Doc { top: "10 0 R", objs: vec![(10, &t)], ..Default::default() }.build_stream(Pack::default());
+    let (lines, out) = run(&b, "set n Grace").unwrap();
+    assert_eq!(lines, ["~ f1 \"Grace\""]);
+    let new = appended(&b, &out);
+    assert!(new.contains("/BaseFont /Helvetica") && new.contains("(Grace) Tj"), "{new}");
+    assert_eq!(see_all(&out)[1], "f1 text n \"Grace\"");
+}
+
+#[test]
+fn direct_option_lists_in_different_object_streams_are_not_mixed_up() {
+    // Both dictionaries are the first object of their own stream, so /Opt sits
+    // at the same offset in each; the cache must still tell them apart.
+    let a = "<</Type/Annot/Subtype/Widget/FT/Ch/T(aa)/Ff 131072/Rect[10 10 110 30]/Opt[(Red)(Green)]/V(Red)>>";
+    let c = "<</Type/Annot/Subtype/Widget/FT/Ch/T(bb)/Ff 131072/Rect[10 10 110 30]/Opt[(One)(Two!)]/V(One)>>";
+    let b = Doc { top: "10 0 R 11 0 R", objs: vec![(10, a), (11, c)], ..Default::default() }
+        .build_stream(Pack { per_object: true, ..Default::default() });
+    let f = File::open(&b).unwrap();
+    assert_eq!(f.get(10).unwrap().body.dict().unwrap().get("Opt").unwrap().start, f.get(11).unwrap().body.dict().unwrap().get("Opt").unwrap().start);
+    assert_eq!(see_all(&b)[1..], ["f1 choice aa \"Red\" [Red|Green]", "f2 choice bb \"One\" [One|Two!]"]);
+    let (_, out) = run(&b, "set bb 'Two!'").unwrap();
+    assert_eq!(see_all(&out)[2], "f2 choice bb \"Two!\" [One|Two!]");
+}
+
+
+#[test]
+fn the_length_of_an_object_stream_may_be_an_object() {
+    for p in [Pack { indirect_len: true, ..Default::default() }, Pack { indirect_len: true, flate: true, hybrid: true, ..Default::default() }] {
+        let b = form_doc().build_stream(p);
+        assert_eq!(see_all(&b), FORM_TREE);
+        let (_, out) = run(&b, "set name Grace").unwrap();
+        assert_eq!(see_all(&out)[1], "f1 text name \"Grace\"");
+    }
+}
+
+/// `see` and an edit both refuse `b` with an error that mentions `want`.
+fn refused(what: &str, b: &[u8], want: &str) {
+    let e = see(b, "h.pdf", &SeeOpts::default()).unwrap_err().to_string();
+    assert!(e.contains(want), "{what}: see said {e}");
+    let e = fail(b, "set name Grace");
+    assert!(e.contains(want), "{what}: set said {e}");
+}
+
+#[test]
+fn bad_cross_reference_streams_are_refused() {
+    let doc = form_doc();
+    let cases: Vec<(&str, Pack, &str)> = vec![
+        ("/W with a field wider than 8", Pack { mangle: Some(|d| d.replace("/W[1 4 2]", "/W[1 4 9]")), ..Default::default() }, "/W"),
+        ("/W with no width", Pack { mangle: Some(|d| d.replace("/W[1 4 2]", "/W[0 0 0]")), ..Default::default() }, "/W"),
+        ("/W with two fields", Pack { mangle: Some(|d| d.replace("/W[1 4 2]", "/W[1 4]")), ..Default::default() }, "/W"),
+        ("/W that is not numbers", Pack { mangle: Some(|d| d.replace("/W[1 4 2]", "/W[1 4 x]")), ..Default::default() }, "unexpected token"),
+        ("/W with a negative width", Pack { mangle: Some(|d| d.replace("/W[1 4 2]", "/W[1 4 -2]")), ..Default::default() }, "/W"),
+        ("no /Size", Pack { mangle: Some(|d| d.replace("/Size", "/Sizz")), ..Default::default() }, "/Size"),
+        ("negative /Size", Pack { mangle: Some(|d| d.replace("/Size ", "/Size -")), ..Default::default() }, "/Size"),
+        ("a huge /Index", Pack { mangle: Some(|d| d.replace("/Root", "/Index[0 99999999999]/Root")), ..Default::default() }, "Index"),
+        ("an /Index of 20 million", Pack { mangle: Some(|d| d.replace("/Root", "/Index[0 20000000]/Root")), ..Default::default() }, "at most"),
+        ("an /Index longer than the data", Pack { mangle: Some(|d| d.replace("/Root", "/Index[0 5000]/Root")), ..Default::default() }, "shorter"),
+        ("an /Index past the last number", Pack { mangle: Some(|d| d.replace("/Root", "/Index[4294967295 2]/Root")), ..Default::default() }, "4294967295"),
+        ("an /Index of odd length", Pack { mangle: Some(|d| d.replace("/Root", "/Index[0 1 2]/Root")), ..Default::default() }, "/Index"),
+        ("a negative /Index", Pack { mangle: Some(|d| d.replace("/Root", "/Index[0 -1]/Root")), ..Default::default() }, "/Index"),
+        ("not /Type /XRef", Pack { mangle: Some(|d| d.replace("/Type/XRef", "/Type/Foo")), ..Default::default() }, "not a cross-reference stream"),
+        ("a /Length past the file", Pack { mangle: Some(|d| d.replace("/Length ", "/Length 9")), ..Default::default() }, "longer than the file"),
+        ("a /Length that is short", Pack { mangle: Some(|d| d.replace("/Length ", "/Length 1/Old ")), ..Default::default() }, "/Length"),
+        ("an indirect /Length", Pack { mangle: Some(|d| d.replace("/Length ", "/Length 2 0 R/Old ")), ..Default::default() }, "direct /Length"),
+        ("the LZW filter", Pack { mangle: Some(|d| d.replace("/W[", "/Filter/LZWDecode/W[")), ..Default::default() }, "LZWDecode"),
+        ("a filter chain", Pack { flate: true, mangle: Some(|d| d.replace("/Filter/FlateDecode", "/Filter[/ASCIIHexDecode/FlateDecode]")), ..Default::default() }, "several filters"),
+        ("deflate over plain data", Pack { mangle: Some(|d| d.replace("/W[", "/Filter/FlateDecode/W[")), ..Default::default() }, "inflate"),
+        ("the TIFF predictor", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Predictor 12", "/Predictor 2")), ..Default::default() }, "TIFF"),
+        ("an unknown predictor", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Predictor 12", "/Predictor 99")), ..Default::default() }, "/Predictor 99"),
+        ("zero predictor columns", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Columns 7", "/Columns 0")), ..Default::default() }, "Columns"),
+        ("huge predictor columns", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Columns 7", "/Columns 9223372036854775807")), ..Default::default() }, "too wide"),
+        ("predictor columns that don't fit the data", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Columns 7", "/Columns 6")), ..Default::default() }, "whole number of rows"),
+        ("a bad predictor tag", Pack { flate: true, predictor: true, bad_tag: true, ..Default::default() }, "unknown tag"),
+        ("16-bit predictor components", Pack { flate: true, predictor: true, mangle: Some(|d| d.replace("/Columns 7", "/Columns 7/BitsPerComponent 16")), ..Default::default() }, "8 bits"),
+    ];
+    for (what, p, want) in cases {
+        refused(what, &doc.build_stream(p), want);
+    }
+    // The same damage in a hybrid file's stream.
+    let b = doc.build_stream(Pack { hybrid: true, mangle: Some(|d| d.replace("/W[1 4 2]", "/W[1 4 9]")), ..Default::default() });
+    refused("a hybrid's /W", &b, "/W");
+}
+
+#[test]
+fn bad_object_streams_are_refused() {
+    let doc = form_doc();
+    let cases: Vec<(&str, Pack, &str)> = vec![
+        ("not /Type /ObjStm", Pack { mangle_stm: Some(|d| d.replace("/Type/ObjStm", "/Type/Foo")), ..Default::default() }, "not an object stream"),
+        ("a huge /N", Pack { mangle_stm: Some(|d| d.replace("/N ", "/N 99999999999/Old ")), ..Default::default() }, "at most"),
+        ("an /N of 5 million", Pack { mangle_stm: Some(|d| d.replace("/N ", "/N 5000000/Old ")), ..Default::default() }, "at most"),
+        ("an /N past the header", Pack { mangle_stm: Some(|d| d.replace("/N ", "/N 20/Old ")), ..Default::default() }, "expected a number"),
+        ("no /N", Pack { mangle_stm: Some(|d| d.replace("/N ", "/Z ")), ..Default::default() }, "/N"),
+        ("a negative /N", Pack { mangle_stm: Some(|d| d.replace("/N ", "/N -")), ..Default::default() }, "/N"),
+        ("a /First past the data", Pack { mangle_stm: Some(|d| d.replace("/First ", "/First 9")), ..Default::default() }, "/First"),
+        ("a negative /First", Pack { mangle_stm: Some(|d| d.replace("/First ", "/First -")), ..Default::default() }, "/First"),
+        ("a short /Length", Pack { mangle_stm: Some(|d| d.replace("/Length ", "/Length 1/Old ")), ..Default::default() }, "/Length"),
+        ("a /Length past the file", Pack { mangle_stm: Some(|d| d.replace("/Length ", "/Length 9")), ..Default::default() }, "longer than the file"),
+        ("an unsupported filter", Pack { mangle_stm: Some(|d| d.replace("/First", "/Filter/RunLengthDecode/First")), ..Default::default() }, "RunLengthDecode"),
+        ("a /Length that names an object in the same stream", Pack { mangle_stm: Some(|d| d.replace("/Length ", "/Length 5 0 R/Old ")), ..Default::default() }, "depend on each other"),
+        (
+            "an entry that names a stream that is no object stream",
+            Pack { slots: Some(|s, _| { s.insert(10, xrow(2, 6, 0)); }), ..Default::default() },
+            "not an object stream",
+        ),
+        (
+            "an entry that names an object stream that is not there",
+            Pack { slots: Some(|s, _| { s.insert(10, xrow(2, 77, 0)); }), ..Default::default() },
+            "not an object written out",
+        ),
+        (
+            "an object stream that is itself inside one",
+            Pack { slots: Some(|s, first| { s.insert(first, xrow(2, first as usize, 0)); }), ..Default::default() },
+            "not an object written out",
+        ),
+        (
+            "an entry whose object is not in the stream it names",
+            Pack { per_object: true, slots: Some(|s, first| { s.insert(10, xrow(2, first as usize, 0)); }), ..Default::default() },
+            "is not in object stream",
+        ),
+        (
+            "an offset past the file",
+            Pack { slots: Some(|s, first| { s.insert(first, xrow(1, 99_999_999, 0)); }), ..Default::default() },
+            "outside the file",
+        ),
+    ];
+    for (what, p, want) in cases {
+        let b = doc.build_stream(p);
+        let e = see(&b, "h.pdf", &SeeOpts::default());
+        let e = e.err().unwrap_or_else(|| panic!("{what}: see accepted it")).to_string();
+        assert!(e.contains(want), "{what}: {e}");
+    }
+}
+
+#[test]
+fn an_object_index_that_is_only_a_hint_is_looked_up_by_number() {
+    // The entry's index is wrong but the stream does hold the object.
+    let p = Pack { slots: Some(|s, first| { s.insert(10, xrow(2, first as usize, 999)); }), ..Default::default() };
+    assert_eq!(see_all(&form_doc().build_stream(p)), FORM_TREE);
+}
+
+#[test]
+fn an_inflate_bomb_is_refused() {
+    // 33 MiB of spaces after the last object: a few dozen KB deflated.
+    let bomb = Pack { flate: true, pad: 33 << 20, ..Default::default() };
+    let b = form_doc().build_stream(bomb);
+    assert!(b.len() < 200_000, "{}", b.len());
+    let t = std::time::Instant::now();
+    refused("an object stream bomb", &b, "expands to more than");
+    // The cross-reference stream too, and its predictor.
+    let bomb = Pack { flate: true, predictor: true, pad_xref: 7 * 5_000_000, ..Default::default() };
+    let b = form_doc().build_stream(bomb);
+    assert!(b.len() < 400_000, "{}", b.len());
+    refused("a cross-reference stream bomb", &b, "expands to more than");
+    // Stopping at the limit takes seconds at most, not the time to inflate gigabytes.
+    assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    // A big but legitimate stream still works.
+    let ok = Pack { flate: true, pad: 8 << 20, ..Default::default() };
+    assert_eq!(see_all(&form_doc().build_stream(ok)), FORM_TREE);
+}
+
+#[test]
+fn damaged_stream_files_never_panic() {
+    let ops = script::parse(EDITS).unwrap();
+    let poke = |bytes: &[u8]| {
+        let _ = see(bytes, "h.pdf", &SeeOpts { full: true, ..Default::default() });
+        let _ = see(bytes, "h.pdf", &SeeOpts { focus: Some("f1".into()), ..Default::default() });
+        let _ = plan(bytes, &ops);
+    };
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let marks = b"<>[]()/ \n0123456789%#\\RobjendstreamxrefVWFirstN";
+    for p in [
+        Pack::default(),
+        Pack { flate: true, predictor: true, ..Default::default() },
+        Pack { hybrid: true, flate: true, ..Default::default() },
+        Pack { per_object: true, indirect_len: true, ..Default::default() },
+    ] {
+        let b = form_doc().build_stream(p);
+        for n in (0..b.len()).step_by(3) {
+            poke(&b[..n]);
+        }
+        for _ in 0..1500 {
+            let mut x = b.clone();
+            for _ in 0..1 + rng.next() % 4 {
+                let at = (rng.next() % x.len() as u64) as usize;
+                x[at] = if rng.next() % 2 == 0 { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
+            }
+            poke(&x);
+        }
+    }
+}
+
+// ---- review fixes: memory and time bounds in the stream readers ----
+
+/// A file made of `sections` cross-reference streams chained with /Prev, each
+/// listing `count` objects with 1-byte rows (a thousandfold deflate) in
+/// numbers no other section lists. It has no objects: `File::open` is the test.
+fn xref_chain(sections: u32, count: u32) -> Vec<u8> {
+    let mut b = b"%PDF-1.7\n".to_vec();
+    let mut prev: Option<usize> = None;
+    for k in 0..sections {
+        let at = b.len();
+        let data = zlib(&vec![0u8; count as usize]);
+        let p = prev.map_or(String::new(), |p| format!("/Prev {p}"));
+        b.extend(
+            format!(
+                "{} 0 obj\n<</Type/XRef/Size {}/W[0 0 1]/Index[{} {count}]/Root 1 0 R{p}/Filter/FlateDecode/Length {}>>\nstream\n",
+                k + 1,
+                (k + 1) * count + 10,
+                k * count + 10,
+                data.len()
+            )
+            .bytes(),
+        );
+        b.extend(&data);
+        b.extend(b"\nendstream\nendobj\n");
+        prev = Some(at);
+    }
+    let last = prev.unwrap();
+    b.extend(format!("startxref\n{last}\n%%EOF\n").bytes());
+    b
+}
+
+#[test]
+fn chained_compressible_xref_streams_are_refused_not_expanded_in_memory() {
+    // One section claiming 2 million objects in a ~3 KB file.
+    let b = xref_chain(1, 2_000_000);
+    assert!(b.len() < 10_000, "{}", b.len());
+    let e = File::open(&b).err().unwrap().to_string();
+    assert!(e.contains("reads at most"), "{e}");
+    // Many sections that each pass the per-file bound but together list far too many.
+    let b = xref_chain(40, 60_000);
+    assert!(b.len() < 20_000, "{}", b.len());
+    let t = std::time::Instant::now();
+    let e = File::open(&b).err().unwrap().to_string();
+    assert!(e.contains("in all"), "{e}");
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    // A few of them are fine.
+    let ok = xref_chain(3, 60_000);
+    assert_eq!(File::open(&ok).unwrap().next_num, 3 * 60_000 + 10);
+    // And the same through `see`, with a message and no panic.
+    assert!(see(&b, "x.pdf", &SeeOpts::default()).is_err());
+}
+
+/// An object stream of `n` objects (`null`, numbered 10..) and a
+/// cross-reference stream that names each one with the wrong index.
+fn many_packed(n: usize) -> Vec<u8> {
+    let (mut head, mut body) = (String::new(), String::new());
+    for i in 0..n {
+        head.push_str(&format!("{} {} ", 10 + i, body.len()));
+        body.push_str("null\n");
+    }
+    let first = head.len();
+    let mut b = b"%PDF-1.7\n".to_vec();
+    let stm = b.len();
+    b.extend(format!("2 0 obj\n<</Type/ObjStm/N {n}/First {first}/Length {}>>\nstream\n{head}{body}\nendstream\nendobj\n", head.len() + body.len()).bytes());
+    let at = b.len();
+    let size = 10 + n;
+    let mut rows = Vec::new();
+    for num in 0..size {
+        rows.extend(match num {
+            2 => xrow(1, stm, 0),
+            1 => xrow(1, 0, 0),
+            // Every object claims to be first in its stream.
+            n if n >= 10 => xrow(2, 2, 0),
+            _ => xrow(0, 0, 0),
+        });
+    }
+    b.extend(format!("{size} 0 obj\n<</Type/XRef/Size {}/W[1 4 2]/Root 1 0 R/Length {}>>\nstream\n", size, rows.len()).bytes());
+    b.extend(&rows);
+    b.extend(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").bytes());
+    b
+}
+
+#[test]
+fn a_wrong_index_hint_on_every_object_is_not_quadratic() {
+    let n = 100_000;
+    let b = many_packed(n);
+    let f = File::open(&b).unwrap();
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let o = f.get(10 + i as u32).unwrap_or_else(|e| panic!("object {}: {e:#}", 10 + i));
+        assert!(matches!(o.body.val, crate::pdf::lex::Val::Null));
+    }
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    assert!(f.get(10 + n as u32).is_err());
+}
+
+#[test]
+fn a_failed_object_stream_is_not_inflated_again() {
+    let b = form_doc().build_stream(Pack { flate: true, pad: 33 << 20, ..Default::default() });
+    let f = File::open(&b).unwrap();
+    let t = std::time::Instant::now();
+    let first = f.get(10).err().unwrap().to_string();
+    assert!(first.contains("expands to more than"), "{first}");
+    let once = t.elapsed();
+    let t = std::time::Instant::now();
+    for n in [1, 2, 10, 11, 12, 13, 14, 15, 1, 2, 10, 11, 12, 13, 14, 15] {
+        let e = f.get(n).err().unwrap().to_string();
+        assert_eq!(e, first);
+    }
+    // Sixteen more reads cost a lookup each, not sixteen inflates.
+    assert!(t.elapsed() < once, "first {once:?}, then {:?}", t.elapsed());
 }
