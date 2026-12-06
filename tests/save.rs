@@ -7,7 +7,7 @@ mod common;
 use common::{no_temp_files, set_readonly, tmp_copy};
 use filecrew::DoOpts;
 use filecrew::pkg::atomic_write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const DOCX: &str = "tests/fixtures/report.docx";
 const EDIT: &str = "replace p2 'Saved by a test'";
@@ -74,6 +74,7 @@ mod windows {
     use super::*;
     use std::io::Write;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::PathBuf;
 
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
@@ -180,15 +181,18 @@ fn relative_links_resolve_against_the_links_folder() {
     // sub/a.docx -> ../real.docx, and b.docx -> sub/a.docx (a two-link chain).
     let a = sub.join("a.docx");
     let b = dir.path().join("b.docx");
-    if !try_symlink(Path::new("../real.docx"), &a) {
+    // Built with join so Windows gets backslashes: it can't follow `/` in a link target.
+    let to_real = Path::new("..").join("real.docx");
+    let to_a = Path::new("sub").join("a.docx");
+    if !try_symlink(&to_real, &a) {
         return;
     }
-    assert!(try_symlink(Path::new("sub/a.docx"), &b));
+    assert!(try_symlink(&to_a, &b));
     let before = std::fs::read(&real).unwrap();
     filecrew::run_do(&b, EDIT, &opts()).unwrap();
     assert!(is_link(&a) && is_link(&b), "a link was replaced by a regular file");
-    assert_eq!(std::fs::read_link(&a).unwrap(), Path::new("../real.docx"));
-    assert_eq!(std::fs::read_link(&b).unwrap(), Path::new("sub/a.docx"));
+    assert_eq!(std::fs::read_link(&a).unwrap(), to_real);
+    assert_eq!(std::fs::read_link(&b).unwrap(), to_a);
     assert_ne!(std::fs::read(&real).unwrap(), before);
     no_temp_files(dir.path());
     no_temp_files(&sub);
