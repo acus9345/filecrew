@@ -14,89 +14,13 @@
 use crate::odf::{self, DataKind, Ns, Styles, child, copy_retagged, is, open_tag, retag};
 use crate::pkg::{Changes, Package};
 use crate::script::{Arg, Op};
+use crate::text::{Range, addr, days_in_month, parse_cell, parse_range, show_str};
 use crate::xml::{Doc, Patch, esc_text};
-use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
+use crate::{Lines, Plan, SeeOpts, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashSet};
 
 // ---------- cell addresses (as in xlsx) ----------
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Range {
-    c1: u32,
-    r1: u32,
-    c2: u32,
-    r2: u32,
-}
-
-impl Range {
-    fn cell(r: u32, c: u32) -> Range {
-        Range { c1: c, r1: r, c2: c, r2: r }
-    }
-    fn single(&self) -> Option<(u32, u32)> {
-        (self.c1 == self.c2 && self.r1 == self.r2).then_some((self.r1, self.c1))
-    }
-    fn contains(&self, r: u32, c: u32) -> bool {
-        r >= self.r1 && r <= self.r2 && c >= self.c1 && c <= self.c2
-    }
-    fn extend(&mut self, r: u32, c: u32) {
-        self.c1 = self.c1.min(c);
-        self.c2 = self.c2.max(c);
-        self.r1 = self.r1.min(r);
-        self.r2 = self.r2.max(r);
-    }
-    fn show(&self) -> String {
-        match self.single() {
-            Some((r, c)) => addr(r, c),
-            None => format!("{}:{}", addr(self.r1, self.c1), addr(self.r2, self.c2)),
-        }
-    }
-}
-
-fn col_name(mut c: u32) -> String {
-    let mut s = Vec::new();
-    while c > 0 {
-        s.push(b'A' + ((c - 1) % 26) as u8);
-        c = (c - 1) / 26;
-    }
-    s.reverse();
-    String::from_utf8(s).unwrap_or_default()
-}
-
-fn addr(r: u32, c: u32) -> String {
-    format!("{}{r}", col_name(c))
-}
-
-/// Parse `B3` / `$B$3` into (row, col).
-fn parse_cell(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim().replace('$', "");
-    let split = s.find(|c: char| c.is_ascii_digit())?;
-    let (letters, digits) = s.split_at(split);
-    if letters.is_empty() || letters.len() > 3 || !letters.chars().all(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    if !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let col = letters.to_ascii_uppercase().bytes().fold(0u32, |a, b| a * 26 + (b - b'A' + 1) as u32);
-    let row: u32 = digits.parse().ok()?;
-    if row == 0 || row > 1_048_576 || col > 16_384 {
-        return None;
-    }
-    Some((row, col))
-}
-
-fn parse_range(s: &str) -> Result<Range> {
-    let (a, b) = s.split_once(':').unwrap_or((s, s));
-    match (parse_cell(a), parse_cell(b)) {
-        (Some((r1, c1)), Some((r2, c2))) => {
-            let mut g = Range::cell(r1, c1);
-            g.extend(r2, c2);
-            Ok(g)
-        }
-        _ => bail!("bad cell ref '{s}'"),
-    }
-}
 
 // ---------- formulas: OpenFormula <-> A1 ----------
 
@@ -390,15 +314,6 @@ fn show_formula(attr: &str) -> String {
 
 // ---------- dates ----------
 
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 /// `2025-11-30` or `2025-11-30T14:30[:00]` → the ISO text ODF stores
 /// (`2025-11-30`, `2025-11-30T14:30:00`).
 fn iso_date(s: &str) -> Option<String> {
@@ -502,11 +417,11 @@ impl<'a> Book<'a> {
     }
 
     fn tattr(&self, id: usize, local: &str) -> Option<&str> {
-        self.doc.node(id).attr_exact(&format!("{}{local}", self.ns.table))
+        self.doc.node(id).attr_ns(&self.ns.table, local)
     }
 
     fn oattr(&self, id: usize, local: &str) -> Option<&str> {
-        self.doc.node(id).attr_exact(&format!("{}{local}", self.ns.office))
+        self.doc.node(id).attr_ns(&self.ns.office, local)
     }
 
     fn sheet_index(&self, name: &str) -> Result<usize> {
@@ -623,20 +538,6 @@ impl<'a> Book<'a> {
     fn cell_style(&self, c: usize) -> Option<&str> {
         self.tattr(c, "style-name")
     }
-}
-
-fn show_str(s: &str, grid: bool) -> String {
-    if !grid {
-        return q(s, 2000);
-    }
-    let ambiguous = s.is_empty()
-        || s.trim() != s
-        || s.parse::<f64>().is_ok()
-        || s.starts_with('=')
-        || s.eq_ignore_ascii_case("true")
-        || s.eq_ignore_ascii_case("false")
-        || s.contains(['\n', '"']);
-    if ambiguous { q(s, 40) } else { cell(s, 40) }
 }
 
 // ---------- one sheet ----------
@@ -870,9 +771,7 @@ impl Sheet {
             let last = (row.last()).min(area.r2).min(first.saturating_add(99));
             for r in first..=last {
                 if out.full() {
-                    // Counted, not built.
-                    let rf = format!("s{}.{}", self.idx + 1, Range { r1: r, ..area }.show());
-                    out.push("", Some(&rf));
+                    out.skip(|| format!("s{}.{}", self.idx + 1, Range { r1: r, ..area }.show()));
                     continue;
                 }
                 let mut cells: Vec<(u32, usize)> = Vec::new();
@@ -1178,7 +1077,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
         return Ok(Plan { lines, changes: Changes::default() });
     }
     let new = crate::xml::apply(&bytes, patches)?;
-    Doc::parse(&new).context("internal error: edited content.xml doesn't parse")?;
+    crate::xml::check(&new).context("internal error: edited content.xml doesn't parse")?;
     if wrote_formula || stripped {
         lines.push("· formulas recalculate on open".into());
     }
@@ -1274,15 +1173,18 @@ fn affected_sheets(book: &Book, edited: &[usize]) -> Vec<usize> {
                 .collect()
         })
         .collect();
-    // Named ranges and expressions: (name, definition).
+    // Named ranges and expressions: (name, definition). The tag and attribute
+    // names are built once, not per node: this scans every element.
+    let (t_range, t_expr) = (format!("{t}named-range"), format!("{t}named-expression"));
+    let (a_name, a_addr, a_expr) = (format!("{t}name"), format!("{t}cell-range-address"), format!("{t}expression"));
     let names: Vec<(String, String)> = book
         .doc
         .nodes
         .iter()
-        .filter(|n| n.name == format!("{t}named-range") || n.name == format!("{t}named-expression"))
+        .filter(|n| n.name == t_range || n.name == t_expr)
         .map(|n| {
-            let name = n.attr_exact(&format!("{t}name")).unwrap_or_default().to_lowercase();
-            let def = n.attr_exact(&format!("{t}cell-range-address")).or(n.attr_exact(&format!("{t}expression"))).unwrap_or_default();
+            let name = n.attr_exact(&a_name).unwrap_or_default().to_lowercase();
+            let def = n.attr_exact(&a_addr).or(n.attr_exact(&a_expr)).unwrap_or_default();
             (name, def.to_string())
         })
         .collect();
@@ -1386,7 +1288,7 @@ fn validate(book: &Book, sheet: &Sheet, ch: &Change) -> Result<()> {
     let data = effective_style(book, sheet, r, c).and_then(|s| book.styles.data_style("table-cell", &s).copied());
     match &ch.val {
         NewVal::Percent(x) if !data.is_some_and(|d| d.kind == DataKind::Percent) => {
-            bail!("{label} isn't formatted as a percentage, so 41% would not display as one; set {x} or format the cell first")
+            bail!("{label} isn't formatted as a percentage, so the value would not display as one; set the fraction {x} or format the cell first")
         }
         NewVal::Date(_) if !data.is_some_and(|d| matches!(d.kind, DataKind::Date { .. })) => {
             bail!("{label} isn't formatted as a date; quote the value to store it as text, or format the cell first")
@@ -1475,7 +1377,7 @@ fn new_cell(cx: &Ctx, ch: &Change, existing: Option<usize>) -> Result<(String, O
     let xml = match existing {
         Some(e) => {
             let tag = retag(open_tag(&book.doc, e), &drops, &set);
-            join_cell(&tag, &book.doc.node(e).name, &body)
+            join_cell(&tag, book.doc.node(e).name, &body)
         }
         None => {
             let mut tag = format!("<{t}table-cell");
@@ -1525,7 +1427,8 @@ fn stripped_copy(cx: &Ctx, cr: &CellRun, k: u32) -> String {
         return copy_retagged(&book.doc, node, &[rep.as_str()], &set);
     }
     // Keep the formula, drop its cached result.
-    let keep_formula: Vec<&str> = drop.iter().map(String::as_str).filter(|d| *d != format!("{t}formula")).collect();
+    let formula = format!("{t}formula");
+    let keep_formula: Vec<&str> = drop.iter().map(String::as_str).filter(|d| *d != formula).collect();
     let mut drops = keep_formula;
     drops.push(rep.as_str());
     let tag = retag(open_tag(&book.doc, node), &drops, &set);
@@ -1535,7 +1438,7 @@ fn stripped_copy(cx: &Ctx, cr: &CellRun, k: u32) -> String {
         let n = book.doc.node(k);
         body.push_str(std::str::from_utf8(&book.doc.src[n.start..n.end]).unwrap_or(""));
     }
-    join_cell(&tag, &book.doc.node(node).name, &body)
+    join_cell(&tag, book.doc.node(node).name, &body)
 }
 
 /// A row element (`k` repeats of it, or one edited row) holding `body`.
@@ -1545,7 +1448,7 @@ fn row_xml(book: &Book, row: &RowRun, k: u32, body: &str) -> String {
     let kk = k.to_string();
     let set: Vec<(&str, &str)> = if k > 1 { vec![(rep.as_str(), kk.as_str())] } else { Vec::new() };
     let tag = retag(open_tag(&book.doc, row.node), &[rep.as_str()], &set);
-    join_cell(&tag, &book.doc.node(row.node).name, body)
+    join_cell(&tag, book.doc.node(row.node).name, body)
 }
 
 /// The cells of `row` as XML: unchanged, with cached formula values stripped,

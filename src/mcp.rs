@@ -5,16 +5,13 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-const SEE_DESC: &str = "Read a .docx/.xlsx/.pptx/.odt/.ods/.pdf as a compact tree with refs. Pass ref to zoom in. \
-docx: p3, t1.r2.c3. xlsx: s1, s1.B3, Sales!B3. pptx: sl2, sl2.sh3, sl3.sh2.r2.c3, sl2.notes. \
-odt: as docx. ods: as xlsx. pdf: f1, or the field name.";
-const DO_DESC: &str = "Edit a file by ref in one batch; saves atomically, keeps untouched bytes; replies only with changes. Separate ops with ;\n\
-docx: replace p3 'text'; set t1.r2.c3 'text'; sub p3|* 'old' 'new'; insert [before] p3 'text'; delete p3; style p3 Heading2.\n\
-xlsx: set s1.B3 42|'text'|=SUM(B1:B2)|41%|2025-11-30|TRUE; clear s1.B3.\n\
-pptx: replace|set sl2.sh2 'text' (shape, paragraph or cell); sub sl2.sh2|sl2|sl2.notes|* 'old' 'new'; insert [before] sl2.sh2.p1 'text'; delete sl2.sh2.p2.\n\
-odt: as docx, but style only changes heading levels (style p2 h2).\n\
-ods: as xlsx.\n\
-pdf: set f1 'text'; set f3 on|off (check box); set f5 pro (radio or choice); clear f1. Form fields only, no page text.";
+const SEE_DESC: &str = "Read a .docx/.xlsx/.pptx/.odt/.ods/.pdf as a compact tree with refs; pass ref to zoom. \
+Refs: p3, t1.r2.c3 (docx, odt); s1, s1.B3, Sales!B3 (xlsx, ods); sl2, sl2.sh3, sl2.notes (pptx); f1 or field name (pdf).";
+const DO_DESC: &str = "Edit by ref in one batch (ops separated by ;); saves atomically, untouched bytes kept. Replies with the changes; a long list is cut, but every change is saved (do not re-run it to see the rest; full: true with dry: true on the unedited file lists them all).\n\
+docx, odt: replace p3 'text'; set t1.r2.c3 'text'; sub p3|* 'old' 'new'; insert [before] p3 'text'; delete p3; style p3 Heading2 (odt: h2 only).\n\
+xlsx, ods: set s1.B3 42|'text'|=SUM(B1:B2)|TRUE; clear s1.B3. 41% and 2025-11-30 only in cells already formatted for them.\n\
+pptx: replace|set sl2.sh2 'text'; sub sl2.sh2|sl2|sl2.notes|* 'old' 'new'; insert [before] sl2.sh2.p1 'text'; delete sl2.sh2.p2.\n\
+pdf: set f1 'text'; set f3 on|off; set f5 pro (radio, choice; case-insensitive except editable combos); clear f1. Form fields only.";
 
 fn tools() -> Value {
     json!({ "tools": [
@@ -29,7 +26,8 @@ fn tools() -> Value {
                 "path": { "type": "string" },
                 "ops": { "type": "string" },
                 "dry": { "type": "boolean", "description": "preview, don't save" },
-                "out": { "type": "string", "description": "save to this path instead" } } } }
+                "out": { "type": "string", "description": "save to this path instead" },
+                "full": { "type": "boolean", "description": "list every change (default: the list is cut at 4000 chars; cut changes are still saved, so do not re-run the batch to see them; to list them, run it with dry and full on the unedited file first, or with out so the original stays unedited)" } } } }
     ]})
 }
 
@@ -51,7 +49,8 @@ fn call(name: &str, args: &Value) -> Result<String, String> {
                 dry: args.get("dry").and_then(Value::as_bool).unwrap_or(false),
                 out: args.get("out").and_then(Value::as_str).map(PathBuf::from),
             };
-            crate::run_do(&path, ops, &opts).map_err(|e| format!("{e:#}"))
+            let run = if args.get("full").and_then(Value::as_bool).unwrap_or(false) { crate::run_do_full } else { crate::run_do };
+            run(&path, ops, &opts).map_err(|e| format!("{e:#}"))
         }
         _ => Err(format!("unknown tool {name}")),
     }

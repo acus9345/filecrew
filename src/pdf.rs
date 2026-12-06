@@ -149,12 +149,22 @@ pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> 
         form.ensure_need_appearances(&mut upd);
         lines.push(format!(
             "· {}: no appearance could be built from the PDF's own font, so the stored one was dropped; NeedAppearances is set and viewers redraw the field from its value",
-            dropped.join(", ")
+            field_list(&dropped)
         ));
     }
     let out = upd.write(&file)?;
     verify(bytes, &out, &form, &changes)?;
     Ok((lines, Some(out)))
+}
+
+/// `f1, f2, f3`, or for a long run the first 20 and a count, so one note
+/// can't take the whole reply on a form with hundreds of such fields.
+fn field_list(names: &[String]) -> String {
+    const SHOWN: usize = 20;
+    if names.len() <= SHOWN {
+        return names.join(", ");
+    }
+    format!("{} … (+{} more)", names[..SHOWN].join(", "), names.len() - SHOWN)
 }
 
 /// Re-read the new file: the original is an exact prefix, every field is

@@ -22,6 +22,8 @@ filecrew do report.docx "set t1.r2.c3 '41%'; replace p2 'Q3 results (final)'"
 
 Like deskcrew, output is compact. `see` defaults to 4,000 characters (`--budget`, `--full`, or `see FILE <ref>` to zoom in). Tables and sheets print as `|`-separated rows without quotes. On the fixtures, `see` is 451 characters for a docx whose `document.xml` is 11.5 KB, and 572 characters for an xlsx with 40 KB of XML.
 
+`do` replies have the same 4,000-character cap. Only change lines are cut, from the end, into one `… +N more changes` line; notes, the closing line and errors are never cut. Performance numbers are in [perf.md](perf.md).
+
 ## Format order
 
 | Stage | Formats | Gate |

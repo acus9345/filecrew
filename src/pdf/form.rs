@@ -627,15 +627,37 @@ impl<'f, 'a> Form<'f, 'a> {
             }
             Kind::Choice => {
                 let opts = self.options(f)?;
-                let hit = opts
+                let editable = f.has(flag::COMBO) && f.has(flag::EDIT);
+                // An exact match always wins (even between options that differ
+                // only by case).
+                let mut hit = opts
                     .iter()
                     .position(|o| o.display == value)
                     .or_else(|| opts.iter().position(|o| o.export == value));
+                // Otherwise, as for radio groups, ignore case and surrounding
+                // spaces: 'yes' picks the option 'Yes'. Not in an editable
+                // combo box, where typed text is stored as typed. Two options
+                // that fit equally well are refused, not guessed between.
+                if hit.is_none() && !editable {
+                    let want = value.trim();
+                    let like: Vec<usize> = (0..opts.len())
+                        .filter(|&i| opts[i].display.eq_ignore_ascii_case(want) || opts[i].export.eq_ignore_ascii_case(want))
+                        .collect();
+                    if like.len() > 1 {
+                        let names: Vec<String> = like.iter().take(SHOWN_OPTS).map(|&i| cell(&opts[i].display, 30)).collect();
+                        bail!(
+                            "{who}: {} fits more than one option [{}], which differ only by case; use the exact spelling",
+                            q(value, 30),
+                            names.join("|")
+                        )
+                    }
+                    hit = like.first().copied();
+                }
                 if let Some(ix) = hit {
                     let o = &opts[ix];
                     return Ok(Change::Choice { export: o.export.clone(), display: o.display.clone(), index: Some(ix) });
                 }
-                if f.has(flag::COMBO) && f.has(flag::EDIT) {
+                if editable {
                     if value.chars().any(|c| c < ' ') {
                         bail!("{who}: the value contains a control character");
                     }

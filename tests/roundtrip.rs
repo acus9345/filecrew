@@ -228,6 +228,86 @@ fn xlsx_refusals_change_nothing() {
 }
 
 #[test]
+fn xlsx_percent_and_date_need_a_formatted_cell() {
+    // B2 is a plain number cell, G2 does not exist yet: both would store a
+    // bare 0.41 or serial that displays wrong, so they are refused.
+    assert_unchanged_on_error(XLSX, "set s1.B2 41%", "isn't formatted as a percentage");
+    assert_unchanged_on_error(XLSX, "set s1.G2 41%", "isn't formatted as a percentage");
+    assert_unchanged_on_error(XLSX, "set s1.B2 2025-12-31", "isn't formatted as a date");
+    assert_unchanged_on_error(XLSX, "set s1.G2 2025-12-31", "isn't formatted as a date");
+    // A percent format is not a date format, and the other way round.
+    assert_unchanged_on_error(XLSX, "set s1.E3 2025-12-31", "isn't formatted as a date");
+    assert_unchanged_on_error(XLSX, "set s1.F3 41%", "isn't formatted as a percentage");
+    // Quoted text and plain numbers are always fine, and so is the suggested
+    // fraction.
+    let e = edit(XLSX, "set s1.B2 0.41; set s1.G2 '41%'");
+    assert!(e.reply.starts_with("~ s1.B2 0.41"), "{}", e.reply);
+}
+
+/// book.xlsx with extra styles: a time-only format (xf 5), a percent column
+/// (G, style 1), a date column (H, style 2), a time column (I, style 5), and
+/// styled empty rows 6 (percent), 7 (date).
+fn styled_xlsx() -> (tempfile::TempDir, String) {
+    let src = std::fs::read(XLSX).unwrap();
+    let bytes = common::stress::rezip(
+        &src,
+        |name, data| {
+            let text = String::from_utf8(data.clone()).unwrap_or_default();
+            match name {
+                "xl/styles.xml" => {
+                    let t = text
+                        .replacen("<numFmts count=\"2\">", "<numFmts count=\"3\"><numFmt numFmtId=\"178\" formatCode=\"hh:mm\"/>", 1)
+                        .replacen("<cellXfs count=\"5\">", "<cellXfs count=\"6\">", 1)
+                        .replacen("</cellXfs>", "<xf numFmtId=\"178\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>", 1);
+                    t.into_bytes()
+                }
+                "xl/worksheets/sheet1.xml" => {
+                    let t = text
+                        .replacen("</cols>", "<col min=\"7\" max=\"7\" width=\"9\" style=\"1\" customWidth=\"1\"/><col min=\"8\" max=\"8\" width=\"9\" style=\"2\" customWidth=\"1\"/><col min=\"9\" max=\"9\" width=\"9\" style=\"5\" customWidth=\"1\"/></cols>", 1)
+                        .replacen("<row r=\"8\"", "<row r=\"6\" s=\"1\" customFormat=\"1\"/><row r=\"7\" s=\"2\" customFormat=\"1\"/><row r=\"8\"", 1);
+                    assert!(t != text, "sheet1 not changed");
+                    t.into_bytes()
+                }
+                _ => data,
+            }
+        },
+        Vec::new(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("styled.xlsx");
+    std::fs::write(&path, bytes).unwrap();
+    let p = path.to_str().unwrap().to_string();
+    (dir, p)
+}
+
+#[test]
+fn xlsx_a_new_cell_inherits_its_column_or_row_format() {
+    let (_d, f) = styled_xlsx();
+    // G is a percent column, H a date column; rows 6 and 7 carry a style too.
+    let e = edit(&f, "set s1.G2 41%; set s1.H2 2025-12-31; set s1.B6 12.5%; set s1.B7 2026-01-02");
+    assert!(e.reply.contains("s1.G2 41.0%"), "{}", e.reply);
+    assert!(e.reply.contains("s1.H2 2025-12-31"), "{}", e.reply);
+    assert!(e.reply.contains("s1.B6 12.5%"), "{}", e.reply);
+    assert!(e.reply.contains("s1.B7 2026-01-02"), "{}", e.reply);
+    let sheet = String::from_utf8(common::Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    assert!(sheet.contains("<c r=\"G2\" s=\"1\"><v>0.41</v></c>"), "{sheet}");
+    assert!(sheet.contains("<c r=\"H2\" s=\"2\"><v>46022</v></c>"), "{sheet}");
+    assert!(sheet.contains("<c r=\"B6\" s=\"1\"><v>0.125</v></c>"), "{sheet}");
+    assert!(sheet.contains("<c r=\"B7\" s=\"2\"><v>46024</v></c>"), "{sheet}");
+}
+
+#[test]
+fn xlsx_a_time_only_format_refuses_a_date_and_custom_formats_are_accepted() {
+    let (_d, f) = styled_xlsx();
+    // I is a time-only column: a date would lose its day.
+    assert_unchanged_on_error(&f, "set s1.I2 2025-12-31", "isn't formatted as a date");
+    // E3 uses the custom format 0.0%, F3 the custom yyyy-mm-dd.
+    let e = edit(&f, "set s1.E3 41%; set s1.F3 2025-12-31");
+    assert!(e.reply.contains("s1.E3 41.0%"), "{}", e.reply);
+    assert!(e.reply.contains("s1.F3 2025-12-31"), "{}", e.reply);
+}
+
+#[test]
 fn xlsx_shared_formula_children_are_editable() {
     // D2:D5 is one shared formula; D3 and D4 are its children.
     let e = edit(XLSX, "set s1.D3 0; clear s1.D4");

@@ -6,6 +6,7 @@
 
 use crate::pkg::{self, Changes, Package};
 use crate::script::Op;
+use crate::text::{self, affixes};
 use crate::xml::{Doc, Patch, esc_attr, esc_text};
 use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
@@ -668,8 +669,7 @@ impl<'a> Word<'a> {
         let mut new_text = String::new();
         // Only the differing middle is rewritten, so "grew 12%" → "grew 14%"
         // touches just the "2" and a bold "12%" stays bold.
-        let (cp, cs) = affixes(old, new);
-        let ins = &new[cp..new.len() - cs];
+        let aff = affixes(old, new);
         let mut i = 0;
         while i < segs.len() {
             if let Seg::Fixed(c) = segs[i] {
@@ -684,33 +684,8 @@ impl<'a> Word<'a> {
                 i += 1;
             }
             let texts: Vec<String> = nodes.iter().map(|&n| self.doc.text(n)).collect();
-            let joined = texts.concat();
-            let mut bounds = vec![0usize];
-            for t in &texts {
-                bounds.push(bounds.last().unwrap() + t.len());
-            }
-            let seg_at = |pos: usize| (0..texts.len()).find(|&k| pos < bounds[k + 1]).unwrap_or(texts.len() - 1);
-            let mut news = vec![String::new(); texts.len()];
-            let push_range = |news: &mut Vec<String>, from: usize, to: usize| {
-                let mut pos = from;
-                while pos < to {
-                    let k = seg_at(pos);
-                    let end = to.min(bounds[k + 1]);
-                    news[k].push_str(&joined[pos..end]);
-                    pos = end;
-                }
-            };
-            let mut cur = 0;
-            for (ms, _) in joined.match_indices(old) {
-                let (es, ee) = (ms + cp, ms + old.len() - cs);
-                push_range(&mut news, cur, es);
-                // A pure insertion takes the formatting of the character before it.
-                let k = if ee > es || es == 0 { seg_at(es) } else { seg_at(es - 1) };
-                news[k].push_str(ins);
-                cur = ee;
-                count += 1;
-            }
-            push_range(&mut news, cur, joined.len());
+            let (news, n) = text::sub_stretch(&texts, old, new, aff);
+            count += n;
             for (k, &n) in nodes.iter().enumerate() {
                 if news[k] != texts[k] {
                     let node = self.doc.node(n);
@@ -799,49 +774,17 @@ fn load_styles(pkg: &Package, part: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// Match `Heading2`, `heading 2` or `h2` to a style id.
 fn find_style(styles: &[(String, String)], want: &str) -> Result<String> {
-    let want_l = want.to_ascii_lowercase();
-    let alias = match want_l.strip_prefix('h') {
-        Some(n) if n.len() == 1 && n.chars().all(|c| c.is_ascii_digit()) => format!("heading{n}"),
-        _ => want_l.clone(),
-    };
-    for (id, name) in styles {
-        let name_l = name.to_ascii_lowercase();
-        let keys = [id.to_ascii_lowercase(), name_l.replace(' ', ""), name_l];
-        if keys.iter().any(|k| *k == want_l || *k == alias) {
-            return Ok(id.clone());
-        }
+    if let Some(id) = text::find_style(styles, want) {
+        return Ok(id);
     }
     let ids: Vec<&str> = styles.iter().take(12).map(|(id, _)| id.as_str()).collect();
     bail!("no paragraph style '{want}' in this document; it has: {}", ids.join(", "))
 }
 
-/// Byte lengths of the common prefix and suffix of `a` and `b` (char-aligned, non-overlapping).
-fn affixes(a: &str, b: &str) -> (usize, usize) {
-    let cp: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
-    let cs: usize = a[cp..]
-        .chars()
-        .rev()
-        .zip(b[cp..].chars().rev())
-        .take_while(|(x, y)| x == y)
-        .map(|(x, _)| x.len_utf8())
-        .sum();
-    (cp, cs)
-}
-
+/// `Heading 2` → `h2`; `Normal` → none.
 fn abbrev(style: &str) -> Option<String> {
-    let l = style.to_ascii_lowercase().replace(' ', "");
-    if let Some(n) = l.strip_prefix("heading") {
-        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
-            return Some(format!("h{n}"));
-        }
-    }
-    match l.as_str() {
-        "normal" | "" => None,
-        "listparagraph" => Some("li".into()),
-        _ => Some(l),
-    }
+    text::abbrev(style, &["normal", ""])
 }
 
 pub fn see(pkg: &Package, name: &str, opts: &SeeOpts) -> Result<String> {

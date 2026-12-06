@@ -13,6 +13,7 @@ pub mod pdf;
 pub mod pkg;
 pub mod pptx;
 pub mod script;
+mod text;
 pub mod xlsx;
 pub mod xml;
 
@@ -188,18 +189,30 @@ enum Pending {
     Bytes(Vec<u8>),
 }
 
+/// Run a batch. The reply is kept within [`DEFAULT_BUDGET`] characters by
+/// shortening the list of changes; errors and notes are never cut. See
+/// [`run_do_full`].
 pub fn run_do(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
+    run_do_budget(path, script, opts, DEFAULT_BUDGET)
+}
+
+/// [`run_do`] with the whole list of changes in the reply.
+pub fn run_do_full(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
+    run_do_budget(path, script, opts, usize::MAX)
+}
+
+fn run_do_budget(path: &Path, script: &str, opts: &DoOpts, budget: usize) -> Result<String> {
     let fmt = detect(path)?;
     if let Some(out) = &opts.out {
         if detect(out)? != fmt {
             bail!("--out must have the same file type as the input");
         }
     }
-    do_as(fmt, path, script, opts)
+    do_as(fmt, path, script, opts, budget)
 }
 
 /// `run_do` for an already-detected format (see [`see_as`]).
-fn do_as(fmt: Format, path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
+fn do_as(fmt: Format, path: &Path, script: &str, opts: &DoOpts, budget: usize) -> Result<String> {
     let (lines, pending) = match fmt {
         Format::Pdf => {
             let bytes = pkg::read_file(path)?;
@@ -215,28 +228,85 @@ fn do_as(fmt: Format, path: &Path, script: &str, opts: &DoOpts) -> Result<String
             (plan.lines, pending)
         }
     };
-    let mut reply = lines.join("\n");
+    let dest = opts.out.clone().unwrap_or_else(|| path.to_path_buf());
+    let closing = match &pending {
+        Pending::Nothing => "no changes; file not written".to_string(),
+        _ if opts.dry => "dry run: nothing saved".to_string(),
+        _ => format!("saved {}", display_name(&dest)),
+    };
+    let mut reply = fit_changes(lines, budget, &closing, !opts.dry).join("\n");
     if !reply.is_empty() {
         reply.push('\n');
     }
-    let dest = opts.out.clone().unwrap_or_else(|| path.to_path_buf());
     let bytes = match pending {
-        Pending::Nothing => {
-            reply.push_str("no changes; file not written");
-            None
-        }
-        _ if opts.dry => {
-            reply.push_str("dry run: nothing saved");
-            None
-        }
+        Pending::Nothing => None,
+        _ if opts.dry => None,
         Pending::Package(pkg, changes) => Some(pkg.rebuild(&changes)?),
         Pending::Bytes(bytes) => Some(bytes),
     };
     if let Some(bytes) = bytes {
         pkg::atomic_write(&dest, &bytes)?;
-        reply.push_str(&format!("saved {}", display_name(&dest)));
     }
+    reply.push_str(&closing);
     Ok(reply)
+}
+
+/// The line that replaces the cut changes. `saved`: the edits are already
+/// written, and "(--full)" alone would read as "run it again with --full",
+/// which would apply an insert or a delete twice.
+fn more_changes(hidden: usize, saved: bool) -> String {
+    let noun = if hidden == 1 { "change" } else { "changes" };
+    if saved {
+        format!("… +{hidden} more {noun} (all saved; use --dry --full first, or --out, to list them)")
+    } else {
+        format!("… +{hidden} more {noun} (--full)")
+    }
+}
+
+/// A per-edit line (`~ s1.B3 ...`, `+ ...`, `- ...`). Everything else in a
+/// reply is a note or a refusal and is never cut.
+fn is_change(line: &str) -> bool {
+    line.starts_with("~ ") || line.starts_with("+ ") || line.starts_with("- ")
+}
+
+/// Keep a `do` reply within `budget` characters by dropping change lines from
+/// the end of the list, replacing them with one `… +N more changes` line.
+/// Notes (`· formulas recalculate on open`) are always kept, and the real
+/// `closing` line is counted, so the whole reply stays within the budget
+/// unless the notes alone are longer than it.
+///
+/// `saved`: the edits are already written. The marker then says so, because
+/// "(--full)" alone reads as "run it again with --full", which would apply
+/// an insert or a delete twice (see [`more_changes`]).
+fn fit_changes(lines: Vec<String>, budget: usize, closing: &str, saved: bool) -> Vec<String> {
+    let size = |l: &String| l.chars().count() + 1;
+    let closing = closing.chars().count() + 1;
+    if lines.iter().map(size).sum::<usize>() + closing <= budget {
+        return lines;
+    }
+    let fixed: usize = lines.iter().filter(|l| !is_change(l)).map(size).sum();
+    // Room for the marker as it will really read: the most digits it can
+    // have is the count of every change line.
+    let marker = size(&more_changes(lines.iter().filter(|l| is_change(l)).count(), saved));
+    let mut room = budget.saturating_sub(fixed + closing + marker);
+    let mut out = Vec::with_capacity(lines.len());
+    let mut marker_at = None;
+    let mut hidden = 0usize;
+    for l in lines {
+        if !is_change(&l) {
+            out.push(l);
+        } else if marker_at.is_none() && size(&l) <= room {
+            room -= size(&l);
+            out.push(l);
+        } else {
+            marker_at.get_or_insert(out.len());
+            hidden += 1;
+        }
+    }
+    if let Some(at) = marker_at {
+        out.insert(at, more_changes(hidden, saved));
+    }
+    out
 }
 
 fn display_name(path: &Path) -> String {
@@ -335,6 +405,16 @@ impl Lines {
         self.out.push('\n');
         true
     }
+    /// Count a line without building it. Only valid once [`Lines::full`] is
+    /// true; `r` builds the zoom ref and runs only if no earlier dropped line
+    /// left one for the "more" hint.
+    pub fn skip(&mut self, r: impl FnOnce() -> String) {
+        debug_assert!(self.omitted > 0);
+        self.omitted += 1;
+        if self.first_omitted.is_none() {
+            self.first_omitted = Some(r());
+        }
+    }
     /// Always printed (headers, summaries).
     pub fn force(&mut self, line: &str) {
         self.out.push_str(line);
@@ -428,7 +508,79 @@ mod tests {
             let path = if fmt == Format::Pdf { &raw } else { &zip };
             let want = planned_error(fmt.ext()).to_string();
             assert_eq!(see_as(fmt, path, &SeeOpts::default()).unwrap_err().to_string(), want);
-            assert_eq!(do_as(fmt, path, "set a b", &opts).unwrap_err().to_string(), want);
+            assert_eq!(do_as(fmt, path, "set a b", &opts, DEFAULT_BUDGET).unwrap_err().to_string(), want);
+        }
+    }
+
+    fn changes(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("~ s1.B{i} {}", i * 7)).collect()
+    }
+
+    #[test]
+    fn a_short_reply_is_not_touched() {
+        let l = changes(10);
+        assert_eq!(fit_changes(l.clone(), DEFAULT_BUDGET, "saved a.xlsx", true), l);
+    }
+
+    #[test]
+    fn a_long_list_of_changes_is_cut_with_a_count() {
+        let closing = "saved a-rather-long-file-name.xlsx";
+        let out = fit_changes(changes(1000), DEFAULT_BUDGET, closing, false);
+        // The whole reply, closing line included, is within the budget.
+        let text = format!("{}\n{closing}", out.join("\n"));
+        assert!(text.chars().count() <= DEFAULT_BUDGET, "{}", text.chars().count());
+        assert_eq!(out[0], "~ s1.B1 7");
+        let shown = out.len() - 1;
+        assert_eq!(out.last().unwrap(), &format!("… +{} more changes (--full)", 1000 - shown));
+        // Nothing is cut with no budget.
+        assert_eq!(fit_changes(changes(1000), usize::MAX, closing, false).len(), 1000);
+    }
+
+    #[test]
+    fn a_saved_reply_says_the_changes_are_already_applied() {
+        let out = fit_changes(changes(1000), DEFAULT_BUDGET, "saved a.xlsx", true);
+        let marker = out.last().unwrap();
+        assert!(marker.contains("all saved") && marker.contains("use --dry --full first"), "{marker}");
+        let text = format!("{}\nsaved a.xlsx", out.join("\n"));
+        assert!(text.chars().count() <= DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn one_hidden_change_is_singular() {
+        assert_eq!(more_changes(1, false), "… +1 more change (--full)");
+        assert_eq!(more_changes(2, false), "… +2 more changes (--full)");
+        assert_eq!(more_changes(1, true), "… +1 more change (all saved; use --dry --full first, or --out, to list them)");
+    }
+
+    #[test]
+    fn the_cap_is_hard_for_any_budget_closing_line_and_count() {
+        let closings = ["saved a.xlsx", "dry run: nothing saved", "saved a-very-long-file-name-for-a-report-2026-final-v7.xlsx"];
+        for saved in [false, true] {
+            for n in [30, 1000, 123_456] {
+                for closing in closings {
+                    for budget in (150..2000).step_by(37) {
+                        let out = fit_changes(changes(n), budget, closing, saved);
+                        let text = format!("{}\n{closing}", out.join("\n"));
+                        assert!(text.chars().count() <= budget, "n={n} saved={saved} budget={budget}: {}", text.chars().count());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notes_and_other_lines_are_never_cut() {
+        let mut l = changes(1000);
+        l.push("· formulas recalculate on open".into());
+        l.push("· calcChain dropped (Excel rebuilds it)".into());
+        l.push("some other line".into());
+        // Even a budget too small for any change keeps every note.
+        for budget in [DEFAULT_BUDGET, 300, 0] {
+            let out = fit_changes(l.clone(), budget, "dry run: nothing saved", false);
+            assert!(out.contains(&"· formulas recalculate on open".to_string()), "{budget}");
+            assert!(out.contains(&"· calcChain dropped (Excel rebuilds it)".to_string()), "{budget}");
+            assert!(out.contains(&"some other line".to_string()), "{budget}");
+            assert!(out.iter().any(|x| x.starts_with("… +") && x.ends_with("more changes (--full)")), "{budget}");
         }
     }
 

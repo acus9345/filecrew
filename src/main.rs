@@ -36,6 +36,9 @@ enum Cmd {
         /// Save to another file instead of in place.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// List every change. By default a long list is cut to 4,000 characters; the cut changes are still saved, so do not re-run the batch. To list them, run it with --dry --full on the unedited file first, or with --out so the original stays unedited.
+        #[arg(long)]
+        full: bool,
     },
     /// List the formats filecrew can edit.
     Formats,
@@ -47,14 +50,15 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::See { file, r#ref, budget, full } => filecrew::see(&file, &SeeOpts { focus: r#ref, budget, full }),
-        Cmd::Do { file, ops, dry, out } => {
+        Cmd::Do { file, ops, dry, out, full } => {
             let ops = if ops == "-" {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s).map(|_| s).map_err(Into::into)
             } else {
                 Ok(ops)
             };
-            ops.and_then(|ops| filecrew::run_do(&file, &ops, &DoOpts { dry, out }))
+            let run = if full { filecrew::run_do_full } else { filecrew::run_do };
+            ops.and_then(|ops| run(&file, &ops, &DoOpts { dry, out }))
         }
         Cmd::Formats => Ok(filecrew::SUPPORTED
             .iter()

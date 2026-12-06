@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-06
 
 ### Added
 
 - `.pptx` (PowerPoint): slides, shapes, tables and speaker notes as refs (`sl2.sh3`, `sl3.sh2.r2.c3`, `sl2.notes`). Text edits with `replace`, `set`, `sub`, `insert` and `delete`.
 - `.odt` and `.ods` (OpenDocument text and spreadsheets): the docx and xlsx refs and ops. In odt, `style` changes heading levels only. In ods, formula results that an edit can change are recalculated on open.
-- PDF forms (`.pdf`): fields are listed as `f1` (or by name) and filled with `set` and `clear`: text, check boxes, radio buttons and choices. The change is an incremental update, so the original bytes are kept as a prefix. Page text is not editable. Encrypted, XFA, signed and compressed-xref PDFs are refused.
+- PDF forms (`.pdf`): fields are listed as `f1` (or by name) and filled with `set` and `clear`: text, check boxes, radio buttons and choices. The change is an incremental update, so the original bytes are kept as a prefix. Page text is not editable. Encrypted, XFA, signed and compressed-xref PDFs are refused. A choice or radio value matches an option's display text or export value: an exact match wins, then the match ignores case and surrounding spaces, and the option's own spelling is stored. An editable combo box stores typed text as typed.
+- `docs/perf.md`: how `see` and `do` perform on large files (a 100,000-row xlsx `see` takes about 0.95 s), how it is measured, and how to run the timing tests.
 
 ### Changed
 
@@ -14,6 +15,10 @@
 - XML nested more than 256 levels is refused.
 - The xlsx reply line reads `· formulas recalculate on open` (was `recalc`), matching ods.
 - Saving in place keeps symlinks (the link stays; its target is updated), file permissions and, on Windows, hidden and system attributes. Read-only files are refused and left unchanged.
+- **Breaking for scripts:** in xlsx, `set` with `41%` or a date (`2025-11-30`) is refused unless the cell is formatted as a percentage or date (for a new cell, its column or row counts). Before, these were stored silently as plain numbers (`0.41`, `45991`). Set the fraction or date serial, quote the value to store text (`'41%'`), or format the cell first. ods already did this.
+- `do` replies are kept within 4,000 characters, like `see`. Change lines (`~`, `+`, `-`) are cut from the end and replaced by one `… +N more changes` line; notes, the closing line and errors are never cut. `--full` on the CLI and `full: true` on MCP lift the cap. A cut saved reply means every edit is already written, so do not re-run the batch.
+- Parse errors name the position once: `XML error near byte N: …`.
+- Library API: `xml::Node` has a lifetime, since it borrows from the source bytes; `odf::affixes` is removed; `run_do_full` is added (the whole reply, no cap).
 
 ### Fixed
 

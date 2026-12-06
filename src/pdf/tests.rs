@@ -872,3 +872,35 @@ fn an_indirect_opt_and_a_direct_one_at_the_same_number_do_not_share_options() {
     let (_, out) = run(&b, "set direct B; set indirect Y").unwrap();
     assert_eq!(see_all(&out)[1..], ["f1 choice direct \"B\" [A|B]", "f2 choice indirect \"Y\" [X|Y]"]);
 }
+
+#[test]
+fn a_long_list_of_fields_in_a_note_is_cut() {
+    let names = |n: usize| (1..=n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+    assert_eq!(super::field_list(&names(3)), "f1, f2, f3");
+    assert_eq!(super::field_list(&names(20)), names(20).join(", "));
+    let long = super::field_list(&names(500));
+    assert!(long.starts_with("f1, f2, ") && long.contains("f20 … (+480 more)"), "{long}");
+    assert!(long.len() < 150, "{long}");
+}
+
+#[test]
+fn a_choice_matches_ignoring_case_except_where_that_would_guess() {
+    let combo = "<</Type/Annot/Subtype/Widget/FT/Ch/T(c)/Ff 131072/Rect[10 10 110 30]/Opt[(Norway)[(se)(Sweden)]]/V(Norway)/DA(/Helv 8 Tf 0 g)>>";
+    let edit = "<</Type/Annot/Subtype/Widget/FT/Ch/T(e)/Ff 393216/Rect[10 40 110 60]/Opt[(Red)(Blue)]/V(Red)>>";
+    let twins = "<</Type/Annot/Subtype/Widget/FT/Ch/T(t)/Ff 131072/Rect[10 70 110 90]/Opt[(Red)(RED)(Blue)]/V(Blue)/DA(/Helv 8 Tf 0 g)>>";
+    let b = doc_of(&[(10, combo), (11, edit), (12, twins)]);
+    // A drop-down takes the option's own spelling, by display text or export value.
+    let (_, out) = run(&b, "set c ' sweden '").unwrap();
+    assert!(appended(&b, &out).contains("/V(se)"));
+    run(&b, "set c SE").unwrap();
+    // An editable combo stores what was typed, even when it differs from an option only by case.
+    let (_, out) = run(&b, "set e red").unwrap();
+    assert_eq!(see_all(&out)[2], "f2 choice e \"red\" [Red|Blue] editable");
+    // Options that differ only by case: an exact match wins, else it is refused.
+    let (_, out) = run(&b, "set t RED").unwrap();
+    assert_eq!(see_all(&out)[3], "f3 choice t \"RED\" [Red|RED|Blue]");
+    let (_, out) = run(&b, "set t Red").unwrap();
+    assert_eq!(see_all(&out)[3], "f3 choice t \"Red\" [Red|RED|Blue]");
+    let e = fail(&b, "set t red");
+    assert!(e.contains("fits more than one option [Red|RED]") && e.contains("exact spelling"), "{e}");
+}

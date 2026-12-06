@@ -8,6 +8,8 @@
 //! Each test file uses a different subset, so unused helpers are expected.
 #![allow(dead_code)]
 
+pub mod stress;
+
 use filecrew::pkg::{Changes, Package};
 use filecrew::xml::Doc;
 use filecrew::{DoOpts, SeeOpts};

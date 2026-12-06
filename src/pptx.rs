@@ -11,6 +11,7 @@
 
 use crate::pkg::{self, Changes, Package};
 use crate::script::Op;
+use crate::text::{self, affixes};
 use crate::xml::{Doc, Node, Patch, esc_text};
 use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
@@ -27,8 +28,8 @@ struct Raw {
     notes: Option<Vec<u8>>,
 }
 
-fn rel_id(n: &Node) -> Option<&str> {
-    n.attrs.iter().find(|(k, _)| k.ends_with(":id")).map(|(_, v)| v.as_str())
+fn rel_id<'n>(n: &'n Node) -> Option<&'n str> {
+    n.attrs.iter().find(|(k, _)| k.ends_with(":id")).map(|(_, v)| v.as_ref())
 }
 
 /// Refuse templates, slide shows and macro-enabled decks by content type.
@@ -269,7 +270,7 @@ impl<'a> View<'a> {
         self.doc.children(node).find(|&c| self.doc.node(c).local().starts_with("nv"))
     }
 
-    fn cnv(&self, sh: usize) -> Option<&Node> {
+    fn cnv(&self, sh: usize) -> Option<&Node<'_>> {
         let nv = self.nv(self.shapes[sh].node)?;
         self.doc.child(nv, "cNvPr").map(|c| self.doc.node(c))
     }
@@ -722,8 +723,7 @@ impl<'a> View<'a> {
         let mut new_text = String::new();
         // Only the differing middle is rewritten, so "grew 12%" → "grew 14%"
         // touches just the "2" and a bold "12%" stays bold.
-        let (cp, cs) = affixes(old, new);
-        let ins = &new[cp..new.len() - cs];
+        let aff = affixes(old, new);
         let mut i = 0;
         while i < segs.len() {
             // Breaks and fields end a stretch of runs and can't be matched.
@@ -746,33 +746,8 @@ impl<'a> View<'a> {
                 i += 1;
             }
             let texts: Vec<String> = nodes.iter().map(|&(_, t)| self.doc.text(t)).collect();
-            let joined = texts.concat();
-            let mut bounds = vec![0usize];
-            for t in &texts {
-                bounds.push(bounds.last().copied().unwrap_or(0) + t.len());
-            }
-            let seg_at = |pos: usize| (0..texts.len()).find(|&k| pos < bounds[k + 1]).unwrap_or(texts.len() - 1);
-            let mut news = vec![String::new(); texts.len()];
-            let push_range = |news: &mut Vec<String>, from: usize, to: usize| {
-                let mut pos = from;
-                while pos < to {
-                    let k = seg_at(pos);
-                    let end = to.min(bounds[k + 1]);
-                    news[k].push_str(&joined[pos..end]);
-                    pos = end;
-                }
-            };
-            let mut cur = 0;
-            for (ms, _) in joined.match_indices(old) {
-                let (es, ee) = (ms + cp, ms + old.len() - cs);
-                push_range(&mut news, cur, es);
-                // A pure insertion takes the formatting of the character before it.
-                let k = if ee > es || es == 0 { seg_at(es) } else { seg_at(es - 1) };
-                news[k].push_str(ins);
-                cur = ee;
-                count += 1;
-            }
-            push_range(&mut news, cur, joined.len());
+            let (news, n) = text::sub_stretch(&texts, old, new, aff);
+            count += n;
             for (k, &(run, t)) in nodes.iter().enumerate() {
                 if news[k] != texts[k] {
                     // A run without text is not valid, so an emptied run goes.
@@ -831,19 +806,6 @@ fn retag(raw: &str, from: &str, to: &str) -> String {
         s.replace_range(i.., &format!("</{to}>"));
     }
     s
-}
-
-/// Byte lengths of the common prefix and suffix of `a` and `b` (char-aligned, non-overlapping).
-fn affixes(a: &str, b: &str) -> (usize, usize) {
-    let cp: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
-    let cs: usize = a[cp..]
-        .chars()
-        .rev()
-        .zip(b[cp..].chars().rev())
-        .take_while(|(x, y)| x == y)
-        .map(|(x, _)| x.len_utf8())
-        .sum();
-    (cp, cs)
 }
 
 // ---------- deck ----------

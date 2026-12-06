@@ -9,6 +9,7 @@
 use crate::odf::{self, Leaf, LeafKind, Ns, Para, Styles, child, is, text_xml};
 use crate::pkg::{Changes, Package};
 use crate::script::Op;
+use crate::text::{self, affixes};
 use crate::xml::{Doc, Patch};
 use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
@@ -808,8 +809,7 @@ impl<'a> Text<'a> {
         let mut new_text = String::new();
         // Only the differing middle is rewritten, so "grew 12%" → "grew 14%"
         // touches just the "2" and a bold "12%" stays bold.
-        let (cp, cs) = odf::affixes(old, new);
-        let ins = &new[cp..new.len() - cs];
+        let aff = affixes(old, new);
         let leaves = &m.leaves;
         let mut i = 0;
         while i < leaves.len() {
@@ -825,33 +825,8 @@ impl<'a> Text<'a> {
                 i += 1;
             }
             let texts: Vec<&str> = idx.iter().map(|&k| leaves[k].text.as_str()).collect();
-            let joined = texts.concat();
-            let mut bounds = vec![0usize];
-            for t in &texts {
-                bounds.push(bounds.last().unwrap() + t.len());
-            }
-            let seg_at = |pos: usize| (0..texts.len()).find(|&k| pos < bounds[k + 1]).unwrap_or(texts.len() - 1);
-            let mut news = vec![String::new(); texts.len()];
-            let push_range = |news: &mut Vec<String>, from: usize, to: usize| {
-                let mut pos = from;
-                while pos < to {
-                    let k = seg_at(pos);
-                    let end = to.min(bounds[k + 1]);
-                    news[k].push_str(&joined[pos..end]);
-                    pos = end;
-                }
-            };
-            let mut cur = 0;
-            for (ms, _) in joined.match_indices(old) {
-                let (es, ee) = (ms + cp, ms + old.len() - cs);
-                push_range(&mut news, cur, es);
-                // A pure insertion takes the formatting of the character before it.
-                let k = if ee > es || es == 0 { seg_at(es) } else { seg_at(es - 1) };
-                news[k].push_str(ins);
-                cur = ee;
-                count += 1;
-            }
-            push_range(&mut news, cur, joined.len());
+            let (news, n) = text::sub_stretch(&texts, old, new, aff);
+            count += n;
             for (k, &li) in idx.iter().enumerate() {
                 if news[k] == texts[k] {
                     continue;
@@ -1079,43 +1054,20 @@ impl Removals {
     }
 }
 
-/// Match `Heading 2`, `Heading_20_2`, `heading2` or `h2` to a paragraph
-/// style's name in the file.
 fn find_style(styles: &Styles, want: &str) -> Result<String> {
-    let want_l = want.to_ascii_lowercase();
-    let alias = match want_l.strip_prefix('h') {
-        Some(n) if n.len() == 1 && n.chars().all(|c| c.is_ascii_digit()) => format!("heading{n}"),
-        _ => want_l.clone(),
-    };
     let named: Vec<_> = styles.list.iter().filter(|d| d.family == "paragraph" && !d.auto).collect();
-    for def in &named {
-        let readable = def.display.clone().unwrap_or_else(|| odf::decode_name(&def.name)).to_ascii_lowercase();
-        let keys = [def.name.to_ascii_lowercase(), readable.replace(' ', ""), readable];
-        if keys.iter().any(|k| *k == want_l || *k == alias) {
-            return Ok(def.name.clone());
-        }
+    let readable = |d: &&crate::odf::StyleDef| d.display.clone().unwrap_or_else(|| odf::decode_name(&d.name));
+    let items: Vec<(String, String)> = named.iter().map(|d| (d.name.clone(), readable(d))).collect();
+    if let Some(id) = text::find_style(&items, want) {
+        return Ok(id);
     }
-    let names: Vec<String> = named
-        .iter()
-        .take(12)
-        .map(|d| d.display.clone().unwrap_or_else(|| odf::decode_name(&d.name)))
-        .collect();
+    let names: Vec<&str> = items.iter().take(12).map(|(_, n)| n.as_str()).collect();
     bail!("no paragraph style '{want}' in this document; it has: {}", names.join(", "))
 }
 
 /// `Heading 2` → `h2`; `Standard` → none.
 fn abbrev(style: &str) -> Option<String> {
-    let l = style.to_ascii_lowercase().replace(' ', "");
-    if let Some(n) = l.strip_prefix("heading") {
-        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
-            return Some(format!("h{n}"));
-        }
-    }
-    match l.as_str() {
-        "" | "standard" | "normal" | "defaultparagraphstyle" | "tablecontents" => None,
-        "listparagraph" => Some("li".into()),
-        _ => Some(l),
-    }
+    text::abbrev(style, &["", "standard", "normal", "defaultparagraphstyle", "tablecontents"])
 }
 
 pub fn see(pkg: &Package, name: &str, opts: &SeeOpts) -> Result<String> {

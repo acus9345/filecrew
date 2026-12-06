@@ -4,14 +4,16 @@
 //! as splices on the original bytes ([`Patch`]). Bytes outside an edited span
 //! are never re-serialized, which is how filecrew keeps untouched XML intact.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use std::borrow::Cow;
 use quick_xml::Reader;
+use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 
 #[derive(Debug, Clone)]
-pub struct Node {
+pub struct Node<'a> {
     /// Qualified name as written in the file, e.g. `w:p`.
-    pub name: String,
+    pub name: &'a str,
     /// Offset of `<`.
     pub start: usize,
     /// Offset just after the start tag's `>`.
@@ -20,32 +22,40 @@ pub struct Node {
     pub close_start: usize,
     /// Offset just after the element.
     pub end: usize,
-    pub attrs: Vec<(String, String)>,
+    pub attrs: Vec<(&'a str, Cow<'a, str>)>,
     pub children: Vec<usize>,
     pub parent: Option<usize>,
     pub empty: bool,
 }
 
-impl Node {
+impl Node<'_> {
     pub fn local(&self) -> &str {
-        local(&self.name)
+        local(self.name)
     }
     pub fn attr(&self, local_name: &str) -> Option<&str> {
         self.attrs
             .iter()
             .find(|(k, _)| local(k) == local_name)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_ref())
     }
     /// Namespace prefix with its colon (`w:`), or `""`.
     pub fn prefix(&self) -> &str {
         self.name.find(':').map(|i| &self.name[..=i]).unwrap_or("")
     }
+    /// Like [`Node::attr_exact`] for the name `prefix` + `local`, without
+    /// building that string.
+    pub fn attr_ns(&self, prefix: &str, local: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k.strip_prefix(prefix) == Some(local))
+            .map(|(_, v)| v.as_ref())
+    }
     /// Exact attribute name match, e.g. `r` (not `r:id`).
     pub fn attr_exact(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_ref())
     }
 }
 
@@ -60,7 +70,7 @@ pub fn local(name: &str) -> &str {
 
 pub struct Doc<'a> {
     pub src: &'a [u8],
-    pub nodes: Vec<Node>,
+    pub nodes: Vec<Node<'a>>,
     pub root: usize,
 }
 
@@ -73,25 +83,23 @@ impl<'a> Doc<'a> {
         let mut reader = Reader::from_reader(&src[bom..]);
         reader.config_mut().trim_text(false);
         reader.config_mut().check_end_names = true;
-        let mut nodes: Vec<Node> = Vec::new();
+        let mut nodes: Vec<Node<'a>> = Vec::with_capacity(node_estimate(src));
         let mut stack: Vec<usize> = Vec::new();
         let mut root = None;
         loop {
             let pos = bom + reader.buffer_position() as usize;
-            let ev = reader
-                .read_event()
-                .with_context(|| format!("XML error near byte {pos}"))?;
+            let ev = reader.read_event().map_err(|e| anyhow!("XML error near byte {pos}: {e}"))?;
             match ev {
                 Event::Start(e) => {
                     if stack.len() >= MAX_DEPTH {
                         bail!("XML nested too deep (more than {MAX_DEPTH} levels) near byte {pos}");
                     }
-                    let id = push(&mut nodes, &mut stack, &mut root, &e, pos, false)?;
+                    let id = push(&mut nodes, &mut stack, &mut root, src, &e, pos, false)?;
                     nodes[id].open_end = bom + reader.buffer_position() as usize;
                     stack.push(id);
                 }
                 Event::Empty(e) => {
-                    let id = push(&mut nodes, &mut stack, &mut root, &e, pos, true)?;
+                    let id = push(&mut nodes, &mut stack, &mut root, src, &e, pos, true)?;
                     let end = bom + reader.buffer_position() as usize;
                     let n = &mut nodes[id];
                     n.open_end = end;
@@ -117,7 +125,7 @@ impl<'a> Doc<'a> {
         })
     }
 
-    pub fn node(&self, id: usize) -> &Node {
+    pub fn node(&self, id: usize) -> &Node<'a> {
         &self.nodes[id]
     }
 
@@ -192,25 +200,95 @@ impl<'a> Doc<'a> {
     }
 }
 
-fn push(
-    nodes: &mut Vec<Node>,
+/// Most nodes [`Doc::parse`] reserves room for up front (about 250 MB).
+const MAX_RESERVE: usize = 1 << 21;
+
+/// How many nodes to reserve for `src`: about half the `<` bytes (each
+/// element has a start tag, and most also an end tag), so reserving avoids
+/// re-copying a vector of hundreds of MB as it doubles, but a big part with
+/// little markup (one huge text node) reserves almost nothing. Capped, so
+/// that no input can make the reservation itself the problem.
+fn node_estimate(src: &[u8]) -> usize {
+    let lt = src.iter().filter(|&&b| b == b'<').count();
+    (lt / 2 + 16).min(MAX_RESERVE)
+}
+
+/// Well-formedness check without building a tree: the same errors as
+/// [`Doc::parse`] (bad syntax, mismatched or unclosed tags, too deep, no
+/// root, bad attributes) at a fraction of the cost. Used to verify an edited
+/// part before it is written.
+pub fn check(src: &[u8]) -> Result<()> {
+    let bom = if src.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut reader = Reader::from_reader(&src[bom..]);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    let mut root = false;
+    loop {
+        let pos = bom + reader.buffer_position() as usize;
+        match reader.read_event().map_err(|e| anyhow!("XML error near byte {pos}: {e}"))? {
+            Event::Start(e) => {
+                if depth >= MAX_DEPTH {
+                    bail!("XML nested too deep (more than {MAX_DEPTH} levels) near byte {pos}");
+                }
+                for a in e.attributes().with_checks(false) {
+                    a?;
+                }
+                root = true;
+                depth += 1;
+            }
+            Event::Empty(e) => {
+                for a in e.attributes().with_checks(false) {
+                    a?;
+                }
+                root = true;
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).context("unbalanced XML")?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        bail!("XML ended inside an unclosed element");
+    }
+    if !root {
+        bail!("XML part has no root element");
+    }
+    Ok(())
+}
+
+fn push<'a>(
+    nodes: &mut Vec<Node<'a>>,
     stack: &mut [usize],
     root: &mut Option<usize>,
+    src: &'a [u8],
     e: &BytesStart,
     pos: usize,
     empty: bool,
 ) -> Result<usize> {
-    let name = e.name().as_ref().to_string();
+    // Names and attributes borrow from `src`: the tag text is
+    // `<` + name + attributes, so re-slice it instead of copying.
+    let nl = e.name().as_ref().len();
+    let tl = nl + e.attributes_raw().len();
+    let tag = src
+        .get(pos + 1..pos + 1 + tl)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .with_context(|| format!("XML error near byte {pos}"))?;
+    let name = &tag[..nl];
     let mut attrs = Vec::new();
-    for a in e.attributes().with_checks(false) {
+    for a in Attributes::new(tag, nl).with_checks(false) {
         let a = a?;
-        let k = a.key.as_ref().to_string();
         // Entities only. `Attribute::normalized_value` would also turn tab,
         // CR and LF into spaces, which the old `unescape_value` did not.
-        let v = quick_xml::escape::unescape(&a.value)
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| a.value.clone().into_owned());
-        attrs.push((k, v));
+        let v = match a.value {
+            Cow::Borrowed(s) => quick_xml::escape::unescape(s).unwrap_or(Cow::Borrowed(s)),
+            Cow::Owned(s) => Cow::Owned(
+                quick_xml::escape::unescape(&s).map(|c| c.into_owned()).unwrap_or(s),
+            ),
+        };
+        attrs.push((a.key.into_inner(), v));
     }
     let id = nodes.len();
     nodes.push(Node {
@@ -302,6 +380,48 @@ pub fn apply_at(src: &[u8], patches: &[Patch]) -> Result<(Vec<u8>, Vec<usize>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn a_big_part_with_little_markup_reserves_little() {
+        // 40 MB of text in one element: 120 bytes a node for `len / 24`
+        // nodes would be 200 MB for a tree of two.
+        let mut src = b"<a>".to_vec();
+        src.resize(40 << 20, b'x');
+        src.extend_from_slice(b"</a>");
+        let d = Doc::parse(&src).unwrap();
+        assert_eq!(d.nodes.len(), 1);
+        assert!(d.nodes.capacity() <= 64, "capacity {}", d.nodes.capacity());
+        // And the reservation never passes its cap, whatever the markup.
+        assert!(node_estimate(&vec![b'<'; 8 << 20]) <= MAX_RESERVE);
+    }
+
+    #[test]
+    fn a_parse_error_names_its_position_once() {
+        let e = Doc::parse(b"<a><b></a>").err().unwrap().to_string();
+        assert_eq!(e.matches("XML error near byte").count(), 1, "{e}");
+        assert!(e.contains("byte 6") || e.contains("byte 3") || e.contains("byte 7"), "{e}");
+        let c = check(b"<a><b></a>").unwrap_err().to_string();
+        assert_eq!(c.matches("XML error near byte").count(), 1, "{c}");
+    }
+    #[test]
+    fn check_agrees_with_parse() {
+        let cases: [&[u8]; 8] = [
+            b"<a><b x=\"1\"/>t</a>",
+            b"\xEF\xBB\xBF<?xml version=\"1.0\"?><a/>",
+            b"<a><b></a>",
+            b"<a><b>",
+            b"",
+            b"<?xml version=\"1.0\"?>",
+            b"</a>",
+            b"<a x=1/>",
+        ];
+        for c in cases {
+            assert_eq!(check(c).is_ok(), Doc::parse(c).is_ok(), "{}", String::from_utf8_lossy(c));
+        }
+        let deep = format!("{}{}", "<a>".repeat(MAX_DEPTH + 1), "</a>".repeat(MAX_DEPTH + 1));
+        assert!(check(deep.as_bytes()).is_err());
+    }
 
     #[test]
     fn spans_and_text() {

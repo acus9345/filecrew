@@ -7,8 +7,9 @@
 
 use crate::pkg::{self, Changes, Package};
 use crate::script::{Arg, Op};
+use crate::text::{Range, addr, col_name, days_in_month, parse_cell, parse_range, show_str};
 use crate::xml::{Doc, Patch, esc_attr, esc_text};
-use crate::{Lines, Plan, SeeOpts, cell, check_text, num, plural, q};
+use crate::{Lines, Plan, SeeOpts, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -224,84 +225,6 @@ fn classify(code: &str) -> Fmt {
 
 // ---------- cell addresses ----------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Range {
-    c1: u32,
-    r1: u32,
-    c2: u32,
-    r2: u32,
-}
-
-impl Range {
-    fn cell(r: u32, c: u32) -> Range {
-        Range { c1: c, r1: r, c2: c, r2: r }
-    }
-    fn single(&self) -> Option<(u32, u32)> {
-        (self.c1 == self.c2 && self.r1 == self.r2).then_some((self.r1, self.c1))
-    }
-    fn contains(&self, r: u32, c: u32) -> bool {
-        r >= self.r1 && r <= self.r2 && c >= self.c1 && c <= self.c2
-    }
-    /// Grow to cover cell (r, c).
-    fn extend(&mut self, r: u32, c: u32) {
-        self.c1 = self.c1.min(c);
-        self.c2 = self.c2.max(c);
-        self.r1 = self.r1.min(r);
-        self.r2 = self.r2.max(r);
-    }
-    fn show(&self) -> String {
-        match self.single() {
-            Some((r, c)) => addr(r, c),
-            None => format!("{}:{}", addr(self.r1, self.c1), addr(self.r2, self.c2)),
-        }
-    }
-}
-
-fn col_name(mut c: u32) -> String {
-    let mut s = Vec::new();
-    while c > 0 {
-        s.push(b'A' + ((c - 1) % 26) as u8);
-        c = (c - 1) / 26;
-    }
-    s.reverse();
-    String::from_utf8(s).unwrap_or_default()
-}
-
-fn addr(r: u32, c: u32) -> String {
-    format!("{}{r}", col_name(c))
-}
-
-/// Parse `B3` / `$B$3` into (row, col).
-fn parse_cell(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim().replace('$', "");
-    let split = s.find(|c: char| c.is_ascii_digit())?;
-    let (letters, digits) = s.split_at(split);
-    if letters.is_empty() || letters.len() > 3 || !letters.chars().all(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    if !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let col = letters.to_ascii_uppercase().bytes().fold(0u32, |a, b| a * 26 + (b - b'A' + 1) as u32);
-    let row: u32 = digits.parse().ok()?;
-    if row == 0 || row > 1_048_576 || col > 16_384 {
-        return None;
-    }
-    Some((row, col))
-}
-
-fn parse_range(s: &str) -> Result<Range> {
-    let (a, b) = s.split_once(':').unwrap_or((s, s));
-    match (parse_cell(a), parse_cell(b)) {
-        (Some((r1, c1)), Some((r2, c2))) => {
-            let mut g = Range::cell(r1, c1);
-            g.extend(r2, c2);
-            Ok(g)
-        }
-        _ => bail!("bad cell ref '{s}'"),
-    }
-}
-
 // ---------- dates ----------
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -312,15 +235,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
-}
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
@@ -712,18 +626,21 @@ impl<'a> Sheet<'a> {
     fn grid(&self, book: &Book, range: Option<Range>, out: &mut Lines, si: usize) {
         let Some(area) = range.or_else(|| self.used()) else { return };
         for row in &self.rows {
-            let cells: Vec<&Cell> = self.cells[row.cells.clone()]
+            let mut live = self.cells[row.cells.clone()]
                 .iter()
-                .filter(|c| self.has_content(c) && area.contains(c.row, c.col))
-                .collect();
+                .filter(|c| self.has_content(c) && area.contains(c.row, c.col));
+            if out.full() {
+                // Counted, not built.
+                if let Some(first) = live.next() {
+                    out.skip(|| format!("s{}.{}", si + 1, Range { r1: first.row, ..area }.show()));
+                }
+                continue;
+            }
+            let cells: Vec<&Cell> = live.collect();
             let Some(first) = cells.first() else { continue };
             // The "more" hint zooms into the rest of the area from this row.
             let rest = Range { r1: first.row, ..area };
             let r = format!("s{}.{}", si + 1, rest.show());
-            if out.full() {
-                out.push("", Some(&r));
-                continue;
-            }
             let mut line = String::new();
             let mut prev: Option<u32> = None;
             for c in cells {
@@ -738,20 +655,6 @@ impl<'a> Sheet<'a> {
             out.push(&line, Some(&r));
         }
     }
-}
-
-fn show_str(s: &str, grid: bool) -> String {
-    if !grid {
-        return q(s, 2000);
-    }
-    let ambiguous = s.is_empty()
-        || s.trim() != s
-        || s.parse::<f64>().is_ok()
-        || s.starts_with('=')
-        || s.eq_ignore_ascii_case("true")
-        || s.eq_ignore_ascii_case("false")
-        || s.contains(['\n', '"']);
-    if ambiguous { q(s, 40) } else { cell(s, 40) }
 }
 
 fn show_num(v: &str, fmt: &Fmt, d1904: bool) -> String {
@@ -862,6 +765,10 @@ fn cell_detail(sheet: &Sheet, book: &Book, si: usize, r: u32, c: u32) -> String 
 #[derive(Clone, Debug)]
 enum NewVal {
     Num(String),
+    /// `41%`: stored as the fraction; only valid in a percentage-formatted cell.
+    Percent(String),
+    /// `2025-11-30`: stored as a serial; only valid in a date-formatted cell.
+    Date(String),
     Str(String),
     Bool(bool),
     Formula(String),
@@ -898,10 +805,10 @@ fn parse_value(a: &Arg, d1904: bool) -> Result<NewVal> {
         return Ok(NewVal::Num(x.to_string()));
     }
     if let Some(x) = t.strip_suffix('%').and_then(number) {
-        return Ok(NewVal::Num(((x / 100.0 * 1e12).round() / 1e12).to_string()));
+        return Ok(NewVal::Percent(((x / 100.0 * 1e12).round() / 1e12).to_string()));
     }
     if let Some(serial) = iso_to_serial(t, d1904) {
-        return Ok(NewVal::Num(serial.to_string()));
+        return Ok(NewVal::Date(serial.to_string()));
     }
     // YYYY-MM-DD at the start: a date typo, not text.
     let looks_like_date = t.len() >= 10
@@ -978,7 +885,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
         lines.extend(edit.lines);
         if !edit.patches.is_empty() {
             let new = crate::xml::apply(&bytes, edit.patches)?;
-            Doc::parse(&new).context("internal error: edited sheet doesn't parse")?;
+            crate::xml::check(&new).context("internal error: edited sheet doesn't parse")?;
             out.replaced.insert(part.clone(), new);
         }
     }
@@ -1047,6 +954,7 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
         edit.formula |= matches!(ch.val, NewVal::Formula(_));
         if let Some(cell) = cellmap.get(&(ch.row, ch.col)) {
             let n = sheet.doc.node(cell.node);
+            need_format(book, &label, &ch.val, n.attr_exact("s")).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
             let had = sheet.has_content(cell);
             edit.dropped |= sheet.has_formula(cell);
             if matches!(ch.val, NewVal::Clear) && !had {
@@ -1056,8 +964,8 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
             let keep: Vec<(String, String)> = n
                 .attrs
                 .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "r" | "t" | "vm" | "cm"))
-                .cloned()
+                .filter(|(k, _)| !matches!(*k, "r" | "t" | "vm" | "cm"))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             edit.patches.push(Patch::replace(n, cell_xml(x, &a, &keep, &ch.val), ch.op));
             edit.lines.push((ch.op, change_line(book, &label, &ch.val, n.attr_exact("s"), had)));
@@ -1066,6 +974,7 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
                 continue;
             }
             let style = default_style(sheet, &rowmap, ch.row, ch.col);
+            need_format(book, &label, &ch.val, style.as_deref()).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
             let keep: Vec<(String, String)> = style.iter().map(|s| ("s".to_string(), s.clone())).collect();
             let xml = cell_xml(x, &a, &keep, &ch.val);
             let target = if rowmap.contains_key(&ch.row) { &mut row_inserts } else { &mut new_rows };
@@ -1169,7 +1078,7 @@ fn cell_xml(x: &str, a: &str, keep: &[(String, String)], v: &NewVal) -> String {
         attrs.push_str(&format!(" {k}=\"{}\"", esc_attr(val)));
     }
     match v {
-        NewVal::Num(n) => format!("<{x}c {attrs}><{x}v>{n}</{x}v></{x}c>"),
+        NewVal::Num(n) | NewVal::Percent(n) | NewVal::Date(n) => format!("<{x}c {attrs}><{x}v>{n}</{x}v></{x}c>"),
         NewVal::Bool(b) => format!("<{x}c {attrs} t=\"b\"><{x}v>{}</{x}v></{x}c>", u8::from(*b)),
         NewVal::Str(s) => format!(
             "<{x}c {attrs} t=\"inlineStr\"><{x}is><{x}t xml:space=\"preserve\">{}</{x}t></{x}is></{x}c>",
@@ -1182,9 +1091,24 @@ fn cell_xml(x: &str, a: &str, keep: &[(String, String)], v: &NewVal) -> String {
     }
 }
 
+/// `41%` and dates are stored as plain numbers, so they only read back right
+/// in a cell that is already formatted for them. Refuse otherwise rather than
+/// store 0.41 or 45991 silently (styles.xml is never touched).
+fn need_format(book: &Book, label: &str, v: &NewVal, style: Option<&str>) -> Result<()> {
+    match (v, book.fmt(style)) {
+        (NewVal::Percent(x), f) if !matches!(f, Fmt::Percent(_)) => {
+            bail!("{label} isn't formatted as a percentage, so the value would not display as one; set the fraction {x} or format the cell first")
+        }
+        (NewVal::Date(_), f) if !matches!(f, Fmt::Date { date: true, .. }) => {
+            bail!("{label} isn't formatted as a date; quote the value to store it as text, or format the cell first")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn change_line(book: &Book, label: &str, v: &NewVal, style: Option<&str>, had: bool) -> String {
     let shown = match v {
-        NewVal::Num(n) => show_num(n, book.fmt(style), book.date1904),
+        NewVal::Num(n) | NewVal::Percent(n) | NewVal::Date(n) => show_num(n, book.fmt(style), book.date1904),
         NewVal::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
         NewVal::Str(s) => q(s, 60),
         NewVal::Formula(f) => format!("={f}"),
@@ -1203,7 +1127,7 @@ fn full_calc_on_load(wb: &[u8]) -> Result<Option<Vec<u8>>> {
             return Ok(None);
         }
         let mut tag = format!("<{}", n.name);
-        for (k, v) in n.attrs.iter().filter(|(k, _)| k != "fullCalcOnLoad") {
+        for (k, v) in n.attrs.iter().filter(|(k, _)| *k != "fullCalcOnLoad") {
             tag.push_str(&format!(" {k}=\"{}\"", esc_attr(v)));
         }
         tag.push_str(if n.empty { " fullCalcOnLoad=\"1\"/>" } else { " fullCalcOnLoad=\"1\">" });
@@ -1286,10 +1210,10 @@ mod tests {
     fn values() {
         let a = |t: &str, quoted| Arg { text: t.into(), quoted };
         assert!(matches!(parse_value(&a("42", false), false).unwrap(), NewVal::Num(n) if n == "42"));
-        assert!(matches!(parse_value(&a("41%", false), false).unwrap(), NewVal::Num(n) if n == "0.41"));
+        assert!(matches!(parse_value(&a("41%", false), false).unwrap(), NewVal::Percent(n) if n == "0.41"));
         assert!(matches!(parse_value(&a("42", true), false).unwrap(), NewVal::Str(_)));
         assert!(matches!(parse_value(&a("=A1*2", false), false).unwrap(), NewVal::Formula(f) if f == "A1*2"));
         assert!(matches!(parse_value(&a("inf", false), false).unwrap(), NewVal::Str(_)));
-        assert!(matches!(parse_value(&a("2025-11-30", false), false).unwrap(), NewVal::Num(n) if n == "45991"));
+        assert!(matches!(parse_value(&a("2025-11-30", false), false).unwrap(), NewVal::Date(n) if n == "45991"));
     }
 }

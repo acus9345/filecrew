@@ -65,6 +65,8 @@ Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North
 
 `filecrew do FILE "op; op; ..."` runs every op in one batch. Quote text with `'...'` or `"..."`. Refs always mean what the last `see` showed, even after an `insert` or `delete` earlier in the same batch. `--dry` previews, and `--out PATH` saves a copy.
 
+A `do` reply is kept within 4,000 characters, like `see`. Change lines (`~`, `+`, `-`) are cut from the end and replaced by one line: `… +N more changes (--full)` on a dry run, or `… +N more changes (all saved; …)` on a saved run. Notes, the closing line and errors are never cut. A cut saved reply means every edit is already written, so don't re-run the batch. To list the rest, run `--dry --full` on the unedited file before the real run, or save with `--out` and then run `--dry --full` on the original. `--full` (MCP: `full: true`) lifts the cap.
+
 **docx**
 
 | Op | Does |
@@ -80,10 +82,12 @@ Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North
 
 | Op | Does |
 | --- | --- |
-| `set s1.B3 42` | number. Also `=SUM(B1:B2)`, `'text'`, `41%`, `2025-11-30`, `TRUE` |
+| `set s1.B3 42` | number. Also `=SUM(B1:B2)`, `'text'`, `TRUE`, and `41%` or `2025-11-30` in a cell formatted for them (see below) |
 | `clear s1.B3` | clear the value, keep the cell's style |
 
 New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds.
+
+In xlsx and ods, `set` with `41%` or a date like `2025-11-30` is refused unless the cell is already formatted as a percentage or a date. A new cell takes the format of its column or row. A time-only format doesn't count as a date format. Ways out: set the fraction or date serial (`0.41`, `45991`), quote the value to store it as text (`'41%'`), or format the cell first.
 
 **pptx**
 
@@ -105,7 +109,7 @@ The same ops and refs as docx. `style` only changes between heading levels (`sty
 
 The same ops and refs as xlsx, with these differences:
 
-- `set` on a percentage or date needs a cell already formatted as one (`set s1.B3 41%` is refused on a plain cell, but `set s1.B3 '41%'` stores the text).
+- `set` on a percentage or date follows the xlsx rule above: `set s1.B3 41%` is refused on a plain cell, but `set s1.B3 '41%'` stores the text.
 - `set` takes one cell at a time. A merged cell is set through its top-left cell.
 - An edit drops the cached results of formulas that can depend on it, so the saved file has no stale numbers. The reply says `· formulas recalculate on open`. An opt-in test in [tests/odf.rs](tests/odf.rs) (`cargo test -- --ignored`) checks that LibreOffice recalculates them on open.
 
@@ -115,10 +119,16 @@ The same ops and refs as xlsx, with these differences:
 | --- | --- |
 | `set f1 'text'` | fill a text field. Line breaks need a multiline field |
 | `set f3 on` / `off` | check box |
-| `set f5 pro` | radio button, or a choice: the value must be one of the options (`off` clears a radio) |
+| `set f5 pro` | radio button, or a choice: one of the options (`off` clears a radio) |
 | `clear f1` | empty a text field, or turn a check box or radio off |
 
+A value matches an option's display text or export value (for a radio button, its state name). An exact match wins. Failing that, the match ignores ASCII case and surrounding spaces, so `yes` picks `Yes`, and the field stores the option's own spelling. If a choice fits two or more options that differ only by case, the set is refused: use the exact spelling. An editable combo box stores typed text as typed.
+
 The value and the on/off state change, and the field's appearance is rebuilt from the field's own font when the text can be drawn with it. Otherwise the stored appearance is dropped and the file asks the viewer to redraw the fields. Page text is not editable: `replace`, `sub`, `insert`, `delete` and `style` on a PDF are refused.
+
+## Performance
+
+On a 100,000-row xlsx, `see` takes about 0.95 s and 500 `set`s about 0.83 s. On ods, `see` takes about 1.06 s and 500 `set`s about 1.14 s. The docx, odt, pptx and PDF cases each take under 120 ms, and time grows linearly with file size. The numbers are from one machine; how they are measured, and how to run the timing tests, is in [docs/perf.md](docs/perf.md).
 
 ## Not supported yet
 

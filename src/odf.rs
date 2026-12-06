@@ -99,19 +99,6 @@ pub fn decode_name(s: &str) -> String {
     s.replace("_20_", " ")
 }
 
-/// Byte lengths of the common prefix and suffix of `a` and `b` (char-aligned, non-overlapping).
-pub fn affixes(a: &str, b: &str) -> (usize, usize) {
-    let cp: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
-    let cs: usize = a[cp..]
-        .chars()
-        .rev()
-        .zip(b[cp..].chars().rev())
-        .take_while(|(x, y)| x == y)
-        .map(|(x, _)| x.len_utf8())
-        .sum();
-    (cp, cs)
-}
-
 /// `1.25in`, `3.2cm`, `20mm`, `72pt` → inches.
 pub fn inches(s: &str) -> Option<f64> {
     let s = s.trim();
@@ -372,7 +359,7 @@ impl Walk<'_, '_> {
     }
 
     fn element(&mut self, c: usize, owner: usize) {
-        let name = self.doc.node(c).name.clone();
+        let name = self.doc.node(c).name;
         let ns = self.ns;
         let (text, office, draw) = (&ns.text, &ns.office, &ns.draw);
         if let Some(local) = name.strip_prefix(text.as_str()) {
@@ -614,7 +601,7 @@ impl Styles {
                 for p in doc.children(c) {
                     if is(doc, p, &ns.style, "text-properties") {
                         for (k, v) in &doc.node(p).attrs {
-                            def.text.push((crate::xml::local(k).to_string(), v.clone()));
+                            def.text.push((crate::xml::local(k).to_string(), v.to_string()));
                         }
                     } else if is(doc, p, &ns.style, "paragraph-properties") {
                         let pn = doc.node(p);

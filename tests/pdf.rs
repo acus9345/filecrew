@@ -317,7 +317,13 @@ fn choice_takes_only_listed_options() {
     assert!(e.new_obj(size).text.contains("/F4 8 Tf") && e.new_obj(size).text.contains("(Sweden) Tj"), "{}", e.new_obj(size).text);
     assert_eq!(e.see_diff().1, ["f4 choice country \"Sweden\" [Norway|Sweden|Denmark]"]);
     assert_unchanged_on_error(FORM, "set country Finland", "not one of the options [Norway|Sweden|Denmark]");
-    assert_unchanged_on_error(FORM, "set f4 sweden", "not one of the options");
+    // Case and surrounding spaces don't matter (as for radio groups); the
+    // stored value is the option's own spelling.
+    let ci = edit(FORM, "set f4 ' sweden '");
+    ci.assert_only_values_changed(id.country, &["V", "AP"]);
+    assert!(ci.new_obj(id.country).text.contains("/V (Sweden)"), "{}", ci.new_obj(id.country).text);
+    assert_eq!(ci.see_diff().1, e.see_diff().1);
+    assert_unchanged_on_error(FORM, "set f4 swede", "not one of the options");
 }
 
 #[test]
