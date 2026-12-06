@@ -1,28 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-07
 
 ### Added
 
 - PDF forms: files whose cross-reference is a stream (PDF 1.5 and later), with fields and objects inside object streams (`/Type /ObjStm`), and hybrid files (`/XRefStm`, as Word writes) can be read and filled. Before, they were refused or, for hybrid files, could only be read. An update to a file whose newest cross-reference section is a stream ends in a cross-reference stream (not compressed, with `/Prev`, `/Size`, `/Root`, `/Info` and `/ID`); an object that was inside an object stream is written out again as a plain object. A hybrid or classic file still gets a classic table. Streams must be unfiltered or FlateDecode with a PNG predictor; other filters are refused, as are encryption and streams that inflate to more than 32 MiB (96 MiB in all).
 - `.odp` (OpenDocument presentations): the pptx refs and ops (`sl2`, `sl2.sh3`, `sl3.sh2.r2.c3`, `sl2.notes`; `replace`, `set`, `sub`, `insert`, `delete`). Read from decks saved by LibreOffice Impress and PowerPoint. Only `content.xml` changes. Hidden slides are flagged, a field prints as `‹#›`, and charts, objects, pictures and groups are read only. An empty placeholder (text frame, table cell, LibreOffice's empty notes frame) can be filled. Covered and repeated table cells, text shapes that an animation targets, and paragraphs holding a field are refused as in pptx. Flat `.fodp` and template `.otp` files are refused.
+- `.pptx` (PowerPoint): slides, shapes, tables and speaker notes as refs (`sl2.sh3`, `sl3.sh2.r2.c3`, `sl2.notes`). Text edits with `replace`, `set`, `sub`, `insert` and `delete`.
+- `.odt` and `.ods` (OpenDocument text and spreadsheets): the docx and xlsx refs and ops. In odt, `style` changes heading levels only. In ods, formula results that an edit can change are recalculated on open.
+- PDF forms (`.pdf`): fields are listed as `f1` (or by name) and filled with `set` and `clear`: text, check boxes, radio buttons and choices. The change is an incremental update, so the original bytes are kept as a prefix. Page text is not editable. Encrypted, XFA and signed PDFs are refused. A choice or radio value matches an option's display text or export value: an exact match wins, then the match ignores case and surrounding spaces, and the option's own spelling is stored. An editable combo box stores typed text as typed.
+- `docs/perf.md`: how `see` and `do` perform on large files (a 100,000-row xlsx `see` takes about 0.95 s), how it is measured, and how to run the timing tests.
 
 ### Changed
 
 - xlsx, ods: a date (`2025-12-05`) or percentage (`41%`) set in a cell with no style of its own (and no row or column style) is accepted when the nearest cell above it in the same column, within the next 20 non-empty rows, is formatted as a date or a percentage, like Excel's "extend list formats". The cell takes that cell's style (`s`, or `table:style-name` in ods; no style is added or edited) and the reply says `· s1.F4 took the date format of s1.F3`. With no such cell above, the value is refused as before. In ods the target must show as General.
 - xlsx `see`: in a workbook set to recalculate on open (every workbook after a `do`), formula results are marked `?` (`=SUM(B2:C2)→2500?`) and a line under the header explains that `?` is a result from before the last edit. Before, `see` printed the old cached number as if it were current. The saved bytes are unchanged. ods already drops cached results on edit, so it shows none.
-
-## 0.2.0 — 2026-12-06
-
-### Added
-
-- `.pptx` (PowerPoint): slides, shapes, tables and speaker notes as refs (`sl2.sh3`, `sl3.sh2.r2.c3`, `sl2.notes`). Text edits with `replace`, `set`, `sub`, `insert` and `delete`.
-- `.odt` and `.ods` (OpenDocument text and spreadsheets): the docx and xlsx refs and ops. In odt, `style` changes heading levels only. In ods, formula results that an edit can change are recalculated on open.
-- PDF forms (`.pdf`): fields are listed as `f1` (or by name) and filled with `set` and `clear`: text, check boxes, radio buttons and choices. The change is an incremental update, so the original bytes are kept as a prefix. Page text is not editable. Encrypted, XFA, signed and compressed-xref PDFs are refused. A choice or radio value matches an option's display text or export value: an exact match wins, then the match ignores case and surrounding spaces, and the option's own spelling is stored. An editable combo box stores typed text as typed.
-- `docs/perf.md`: how `see` and `do` perform on large files (a 100,000-row xlsx `see` takes about 0.95 s), how it is measured, and how to run the timing tests.
-
-### Changed
-
 - Files over 1 GiB are refused for every format. Before, only ZIP parts over 1 GiB were refused.
 - XML nested more than 256 levels is refused.
 - The xlsx reply line reads `· formulas recalculate on open` (was `recalc`), matching ods.

@@ -37,8 +37,10 @@ Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF 
 ## Install
 
 ```bash
-cargo install --path .
+cargo install filecrew
 ```
+
+Needs Rust 1.89 or later. Tested on Windows and Linux.
 
 As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `filecrew_see` and `filecrew_do`.
 

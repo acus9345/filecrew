@@ -2,7 +2,7 @@
 name = "filecrew"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 authors = ["acus9345"]
 repository = "https://github.com/acus9345/filecrew"
