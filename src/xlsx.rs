@@ -939,12 +939,11 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
             lines.push("· formulas recalculate on open".into());
         }
     }
-    if dropped_formula {
-        if let Some(cc) = &book.calc_chain {
+    if dropped_formula
+        && let Some(cc) = &book.calc_chain {
             drop_part(pkg, &book.wb_part, cc, "/calcChain", &mut out)?;
             lines.push("· calcChain dropped (Excel rebuilds it)".into());
         }
-    }
     Ok(Plan { lines, changes: out })
 }
 
@@ -1021,12 +1020,11 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
                 continue;
             }
             let mut style = default_style(sheet, &rowmap, ch.row, ch.col);
-            if style.is_none() && !suits(&ch.val, book.fmt(None)) {
-                if let Some((s, from)) = extend_format(sheet, book, ch.row, ch.col, &ch.val) {
+            if style.is_none() && !suits(&ch.val, book.fmt(None))
+                && let Some((s, from)) = extend_format(sheet, book, ch.row, ch.col, &ch.val) {
                     edit.took.push(took(si, ch, from));
                     style = Some(s);
                 }
-            }
             need_format(book, &label, &ch.val, style.as_deref()).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
             let keep: Vec<(String, String)> = style.iter().map(|s| ("s".to_string(), s.clone())).collect();
             let xml = cell_xml(x, &a, &keep, &ch.val);
@@ -1120,13 +1118,11 @@ fn validate(sheet: &Sheet, r: u32, c: u32, label: &str) -> Result<()> {
 
 /// Style for a new cell: the row's if it has a custom format, else its column's.
 fn default_style(sheet: &Sheet, rows: &HashMap<u32, &Row>, r: u32, c: u32) -> Option<String> {
-    if let Some(n) = rows.get(&r).map(|row| sheet.doc.node(row.node)) {
-        if matches!(n.attr("customFormat"), Some("1") | Some("true")) {
-            if let Some(s) = n.attr_exact("s") {
+    if let Some(n) = rows.get(&r).map(|row| sheet.doc.node(row.node))
+        && matches!(n.attr("customFormat"), Some("1") | Some("true"))
+            && let Some(s) = n.attr_exact("s") {
                 return Some(s.to_string());
             }
-        }
-    }
     sheet
         .cols
         .iter()

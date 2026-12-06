@@ -283,12 +283,11 @@ fn read_ref(ch: &[char], i: usize) -> Option<(usize, String)> {
     let (end1, a) = read_cell(ch, j)?;
     let mut end = end1;
     let mut second = None;
-    if ch.get(end1) == Some(&':') {
-        if let Some((e2, b)) = read_cell(ch, end1 + 1) {
+    if ch.get(end1) == Some(&':')
+        && let Some((e2, b)) = read_cell(ch, end1 + 1) {
             end = e2;
             second = Some(b);
         }
-    }
     let first = match &sheet {
         Some(s) => format!("${}.{a}", quote_sheet(s)),
         None => format!(".{a}"),
@@ -406,11 +405,10 @@ impl<'a> Book<'a> {
         if let Some(m) = manifest {
             let md = Doc::parse(m)?;
             for e in md.nodes.iter().filter(|n| n.local() == "file-entry") {
-                if let (Some(p), Some(t)) = (e.attr("full-path"), e.attr("media-type")) {
-                    if t.ends_with("opendocument.chart") {
+                if let (Some(p), Some(t)) = (e.attr("full-path"), e.attr("media-type"))
+                    && t.ends_with("opendocument.chart") {
                         charts.insert(p.trim_end_matches('/').to_string());
                     }
-                }
             }
         }
         Ok(Book { doc, ns, styles, sheets, charts })
@@ -886,11 +884,10 @@ fn cell_detail(book: &Book, sheet: &Sheet, r: u32, c: u32) -> String {
     let raw = book.oattr(node, "value");
     let style = book.cell_style(node).or_else(|| sheet.row_at(r).and_then(|rr| book.tattr(rr.node, "default-cell-style-name"))).or_else(|| sheet.col_style(c));
     let data = style.and_then(|st| book.styles.data_style("table-cell", st));
-    if let Some(raw) = raw {
-        if t == "number" && book.cell_text(node).is_some_and(|x| x != raw) {
+    if let Some(raw) = raw
+        && t == "number" && book.cell_text(node).is_some_and(|x| x != raw) {
             s.push_str(&format!(" raw {raw}"));
         }
-    }
     if let Some(d) = data.filter(|d| !matches!(d.kind, DataKind::Number | DataKind::Text)) {
         s.push_str(&format!(" fmt {}", kind_label(d.kind, d.decimals)));
     }
@@ -1264,11 +1261,10 @@ fn effective_style(book: &Book, sheet: &Sheet, r: u32, c: u32) -> Option<String>
         if let Some(s) = book.tattr(row.node, "default-cell-style-name") {
             return Some(s.to_string());
         }
-    } else if let Some(row) = sheet.row_at(r) {
-        if let Some(s) = book.tattr(row.node, "default-cell-style-name") {
+    } else if let Some(row) = sheet.row_at(r)
+        && let Some(s) = book.tattr(row.node, "default-cell-style-name") {
             return Some(s.to_string());
         }
-    }
     sheet.col_style(c).map(str::to_string)
 }
 
@@ -1342,14 +1338,13 @@ fn validate(book: &Book, sheet: &Sheet, ch: &Change) -> Result<()> {
     if let Some(m) = sheet.matrices.iter().find(|m| m.contains(r, c)) {
         bail!("{label} is part of matrix formula {}; editing matrix formulas isn't supported yet", m.show());
     }
-    if let Some((_, cr)) = sheet.cell_at(r, c) {
-        if book.is_covered(cr.node) {
+    if let Some((_, cr)) = sheet.cell_at(r, c)
+        && book.is_covered(cr.node) {
             match sheet.merged.iter().find(|m| m.contains(r, c)) {
                 Some(m) => bail!("{label} is inside merged {}; set {} instead", m.show(), addr(m.r1, m.c1)),
                 None => bail!("{label} is covered by a merged cell; set the cell that spans it"),
             }
         }
-    }
     let data = landing(book, sheet, ch).0.and_then(|s| book.styles.data_style("table-cell", &s).copied());
     match &ch.val {
         NewVal::Percent(x) if !data.is_some_and(|d| d.kind == DataKind::Percent) => {

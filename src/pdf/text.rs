@@ -14,11 +14,11 @@ const PDFDOC_HIGH: [char; 32] = [
 /// A PDF text string as Rust text.
 pub fn decode_text(b: &[u8]) -> String {
     if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
-        let units = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        let units = rest.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]]));
         return char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect();
     }
     if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
-        let units = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+        let units = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]]));
         return char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect();
     }
     if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

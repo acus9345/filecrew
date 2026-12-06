@@ -543,7 +543,7 @@ fn read_xref_stream(buf: &[u8], off: usize, budget: &Cell<usize>) -> Result<(Has
             let nums: Option<Vec<u32>> =
                 o.array().and_then(|a| a.iter().map(|x| x.int().and_then(|i| u32::try_from(i).ok())).collect());
             match nums {
-                Some(n) if n.len() % 2 == 0 => n.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
+                Some(n) if n.len() % 2 == 0 => n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
                 _ => bail!("damaged PDF: the cross-reference stream's /Index is not pairs of numbers"),
             }
         }

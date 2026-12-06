@@ -246,11 +246,10 @@ impl<'a> Word<'a> {
                 }
             } else if CONTAINERS.iter().any(|l| self.is(c, l)) {
                 self.walk_para(c, segs, runs);
-            } else if self.is(c, "sdt") {
-                if let Some(sc) = self.wchild(c, "sdtContent") {
+            } else if self.is(c, "sdt")
+                && let Some(sc) = self.wchild(c, "sdtContent") {
                     self.walk_para(sc, segs, runs);
                 }
-            }
         }
     }
 
@@ -492,12 +491,11 @@ impl<'a> Word<'a> {
             s.push_str(" alt=");
             s.push_str(&q(d, 60));
         }
-        if with_place {
-            if let Some(l) = self.label_of(para) {
+        if with_place
+            && let Some(l) = self.label_of(para) {
                 s.push_str(" in ");
                 s.push_str(l);
             }
-        }
         s
     }
 
@@ -812,11 +810,10 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     for (i, op) in ops.iter().enumerate() {
         let ctx = || format!("op {} `{}`", i + 1, op.source);
         let mut note_shift = |node: usize, label: &str| {
-            if let Some(pos) = word.blocks.iter().position(|b| b.node() == node) {
-                if shifted.as_ref().is_none_or(|(p, _)| pos < *p) {
+            if let Some(pos) = word.blocks.iter().position(|b| b.node() == node)
+                && shifted.as_ref().is_none_or(|(p, _)| pos < *p) {
                     shifted = Some((pos, label.to_string()));
                 }
-            }
         };
         match op.verb.as_str() {
             "replace" | "set" => {

@@ -1042,11 +1042,10 @@ impl<'a> Deck<'a> {
         for &sh in &s.view.top {
             shape_lines(&s.view, sh, 1, &h, out);
         }
-        if let Some(nv) = &s.notes {
-            if let Some(b) = nv.body {
+        if let Some(nv) = &s.notes
+            && let Some(b) = nv.body {
                 text_lines(nv, "  notes".into(), &nv.shape_paras(b), 1, "notes", &h, out);
             }
-        }
     }
 
     fn see_focus(&self, f: &str, out: &mut Lines) -> Result<()> {
@@ -1330,8 +1329,8 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                 // (part, paragraph)
                 let mut targets: Vec<(Key, usize)> = Vec::new();
                 if op.args[0].text == "*" {
-                    for si in 0..deck.slides.len() {
-                        targets.extend(deck.slides[si].view.all_paras().into_iter().map(|p| ((si, false), p)));
+                    for (si, slide) in deck.slides.iter().enumerate() {
+                        targets.extend(slide.view.all_paras().into_iter().map(|p| ((si, false), p)));
                     }
                 } else {
                     let t = deck.resolve(&op.args[0].text).with_context(ctx)?;

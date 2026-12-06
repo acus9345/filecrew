@@ -573,11 +573,10 @@ impl<'f, 'a> Form<'f, 'a> {
             }
             _ => {}
         }
-        if let Some(v) = f.get("V") {
-            if self.file.resolve(v)?.stream {
+        if let Some(v) = f.get("V")
+            && self.file.resolve(v)?.stream {
                 bail!("{who} stores its value as a stream; filecrew doesn't edit those");
             }
-        }
         Ok(())
     }
 
@@ -862,11 +861,10 @@ impl<'f, 'a> Form<'f, 'a> {
 
     /// `/NeedAppearances true` in the AcroForm, if it is not already.
     pub fn ensure_need_appearances(&self, upd: &mut Updates) {
-        if let Some(a) = &self.acro {
-            if !a.dict.get("NeedAppearances").is_some_and(Obj::is_true) {
+        if let Some(a) = &self.acro
+            && !a.dict.get("NeedAppearances").is_some_and(Obj::is_true) {
                 upd.set_key(a.owner, &a.dict, "NeedAppearances", "true");
             }
-        }
     }
 }
 

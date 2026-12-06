@@ -1362,11 +1362,10 @@ impl<'a> Deck<'a> {
         let key = format!("{}style-name", self.ns.text);
         let span_style = |mut cur: Option<usize>| {
             while let Some(n) = cur.filter(|&n| n != like) {
-                if is(&self.doc, n, &self.ns.text, "span") {
-                    if let Some(s) = self.doc.node(n).attr_exact(&key) {
+                if is(&self.doc, n, &self.ns.text, "span")
+                    && let Some(s) = self.doc.node(n).attr_exact(&key) {
                         return Some(s.to_string());
                     }
-                }
                 cur = self.doc.node(n).parent;
             }
             None
@@ -1526,11 +1525,10 @@ fn chart_paths(pkg: &Package) -> HashSet<String> {
     let Ok(Some(bytes)) = pkg.read_opt("META-INF/manifest.xml") else { return out };
     let Ok(m) = Doc::parse(&bytes) else { return out };
     for e in m.nodes.iter().filter(|n| n.local() == "file-entry") {
-        if e.attr("media-type").is_some_and(|t| t.ends_with(".chart")) {
-            if let Some(p) = e.attr("full-path") {
+        if e.attr("media-type").is_some_and(|t| t.ends_with(".chart"))
+            && let Some(p) = e.attr("full-path") {
                 out.insert(p.trim_start_matches("./").trim_end_matches('/').to_string());
             }
-        }
     }
     out
 }

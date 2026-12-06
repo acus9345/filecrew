@@ -210,11 +210,10 @@ pub fn run_do_full(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
 
 fn run_do_budget(path: &Path, script: &str, opts: &DoOpts, budget: usize) -> Result<String> {
     let fmt = detect(path)?;
-    if let Some(out) = &opts.out {
-        if detect(out)? != fmt {
+    if let Some(out) = &opts.out
+        && detect(out)? != fmt {
             bail!("--out must have the same file type as the input");
         }
-    }
     do_as(fmt, path, script, opts, budget)
 }
 

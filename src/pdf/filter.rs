@@ -157,7 +157,7 @@ fn png_undo(data: &[u8], columns: usize, colors: usize) -> Result<Vec<u8>> {
     let row = columns.checked_mul(colors).filter(|&r| r <= MAX_ROW).ok_or_else(|| anyhow!("a stream's predictor rows are too wide"))?;
     let stride = row + 1;
     // Checked before `prev` and `cur` are allocated: a row can't be longer than the data.
-    if data.len() % stride != 0 {
+    if !data.len().is_multiple_of(stride) {
         bail!("damaged PDF: a stream's predictor data is not a whole number of rows");
     }
     let mut out = Vec::with_capacity(data.len() - data.len() / stride);

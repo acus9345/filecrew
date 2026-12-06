@@ -647,12 +647,11 @@ impl<'a> Text<'a> {
             s.push_str(" alt=");
             s.push_str(&q(&alt, 60));
         }
-        if with_place {
-            if let Some(l) = self.label_of(para) {
+        if with_place
+            && let Some(l) = self.label_of(para) {
                 s.push_str(" in ");
                 s.push_str(l);
             }
-        }
         s
     }
 
@@ -904,11 +903,10 @@ impl<'a> Text<'a> {
         let m = self.para(p);
         self.check_editable(&m, label)?;
         self.check_anchors(&m, label)?;
-        if let Some(name) = self.tattr(p, "style-name") {
-            if self.styles.chain("paragraph", name).iter().any(|d| d.master_page) {
+        if let Some(name) = self.tattr(p, "style-name")
+            && self.styles.chain("paragraph", name).iter().any(|d| d.master_page) {
                 bail!("{label} starts a new page style (it holds a page break or page layout), so it can't be deleted");
             }
-        }
         let blocks = if container == self.body { self.blocks.clone() } else { self.blocks_in(container) };
         if blocks.iter().filter(|b| matches!(b, Block::P(_))).count() <= 1 {
             bail!("{label} is the only paragraph here; use replace {label} '' to empty it");
@@ -981,8 +979,8 @@ impl<'a> Text<'a> {
         }
         let cur = self.tattr(p, "style-name").map(str::to_string);
         let mut name = target.to_string();
-        if let Some(cur) = cur.as_deref() {
-            if self.styles.get("paragraph", cur).is_some_and(|d| d.auto) {
+        if let Some(cur) = cur.as_deref()
+            && self.styles.get("paragraph", cur).is_some_and(|d| d.auto) {
                 let auto_el = self.auto_styles().and_then(|a| {
                     self.doc.children(a).find(|&s| {
                         is(&self.doc, s, &self.ns.style, "style")
@@ -1006,7 +1004,6 @@ impl<'a> Text<'a> {
                     };
                 }
             }
-        }
         let mut set: Vec<(String, String)> = vec![(format!("{t}style-name"), name)];
         if let Some(level) = heading.filter(|l| Some(l.as_str()) != self.tattr(p, "outline-level")) {
             set.push((format!("{t}outline-level"), level));
@@ -1096,11 +1093,10 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     for (i, op) in ops.iter().enumerate() {
         let ctx = || format!("op {} `{}`", i + 1, op.source);
         let mut note_shift = |node: usize, label: &str| {
-            if let Some(pos) = text.blocks.iter().position(|b| b.node() == node) {
-                if shifted.as_ref().is_none_or(|(p, _)| pos < *p) {
+            if let Some(pos) = text.blocks.iter().position(|b| b.node() == node)
+                && shifted.as_ref().is_none_or(|(p, _)| pos < *p) {
                     shifted = Some((pos, label.to_string()));
                 }
-            }
         };
         match op.verb.as_str() {
             "replace" | "set" => {

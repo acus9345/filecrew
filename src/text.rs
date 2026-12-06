@@ -65,11 +65,10 @@ pub(crate) fn sub_stretch<S: AsRef<str>>(texts: &[S], old: &str, new: &str, aff:
 /// anything else its lower-case name without spaces.
 pub(crate) fn abbrev(style: &str, plain: &[&str]) -> Option<String> {
     let l = style.to_ascii_lowercase().replace(' ', "");
-    if let Some(n) = l.strip_prefix("heading") {
-        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(n) = l.strip_prefix("heading")
+        && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
             return Some(format!("h{n}"));
         }
-    }
     if plain.contains(&l.as_str()) {
         return None;
     }

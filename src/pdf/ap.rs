@@ -16,13 +16,12 @@ fn unhash(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'#' {
-            if let (Some(h), Some(l)) = (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c))) {
+        if b[i] == b'#'
+            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c))) {
                 out.push(h * 16 + l);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
@@ -221,11 +220,10 @@ pub fn load_font(file: &File, dr: Option<&Obj>, name: &[u8]) -> Result<Option<Fo
         None => None,
     };
     let desc = desc.as_ref().and_then(|r| r.obj().dict());
-    if let Some(d) = desc {
-        if d.get("FontFile").is_some() || d.get("FontFile2").is_some() || d.get("FontFile3").is_some() {
+    if let Some(d) = desc
+        && (d.get("FontFile").is_some() || d.get("FontFile2").is_some() || d.get("FontFile3").is_some()) {
             return Ok(None);
         }
-    }
     let base = fd.get("BaseFont").and_then(Obj::name).map(|n| String::from_utf8_lossy(n).to_ascii_lowercase()).unwrap_or_default();
     if base.contains("symbol") || base.contains("dingbats") {
         return Ok(None);

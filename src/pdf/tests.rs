@@ -551,7 +551,7 @@ fn hostile_input_never_panics() {
         let mut x = b.clone();
         for _ in 0..1 + rng.next() % 4 {
             let at = (rng.next() % x.len() as u64) as usize;
-            x[at] = if rng.next() % 2 == 0 { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
+            x[at] = if rng.next().is_multiple_of(2) { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
         }
         poke(&x);
     }
@@ -1471,7 +1471,7 @@ fn damaged_stream_files_never_panic() {
             let mut x = b.clone();
             for _ in 0..1 + rng.next() % 4 {
                 let at = (rng.next() % x.len() as u64) as usize;
-                x[at] = if rng.next() % 2 == 0 { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
+                x[at] = if rng.next().is_multiple_of(2) { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
             }
             poke(&x);
         }
