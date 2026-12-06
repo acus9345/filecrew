@@ -263,6 +263,37 @@ fn more_changes(hidden: usize, saved: bool) -> String {
     }
 }
 
+/// A cell that took its number format from a neighbour (see `xlsx` and
+/// `ods`: "extend list formats" for a date or a percentage).
+pub(crate) struct Took {
+    pub op: usize,
+    pub cell: String,
+    /// `date` or `percent`.
+    pub kind: &'static str,
+    pub from: String,
+}
+
+/// One note per source cell: `· s1.F4, s1.F5 took the date format of s1.F3`.
+/// At most three cells are named, so a long fill stays one short line.
+pub(crate) fn took_notes(mut took: Vec<Took>) -> Vec<String> {
+    took.sort_by_key(|t| t.op);
+    let mut groups: Vec<(&'static str, String, Vec<String>)> = Vec::new();
+    for t in took {
+        match groups.iter_mut().find(|g| g.0 == t.kind && g.1 == t.from) {
+            Some(g) => g.2.push(t.cell),
+            None => groups.push((t.kind, t.from, vec![t.cell])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(kind, from, cells)| {
+            let shown = cells.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let more = if cells.len() > 3 { format!(" and {} more", cells.len() - 3) } else { String::new() };
+            format!("· {shown}{more} took the {kind} format of {from}")
+        })
+        .collect()
+}
+
 /// A per-edit line (`~ s1.B3 ...`, `+ ...`, `- ...`). Everything else in a
 /// reply is a note or a refusal and is never cut.
 fn is_change(line: &str) -> bool {

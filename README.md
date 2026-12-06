@@ -85,9 +85,9 @@ A `do` reply is kept within 4,000 characters, like `see`. Change lines (`~`, `+`
 | `set s1.B3 42` | number. Also `=SUM(B1:B2)`, `'text'`, `TRUE`, and `41%` or `2025-11-30` in a cell formatted for them (see below) |
 | `clear s1.B3` | clear the value, keep the cell's style |
 
-New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds.
+New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds. Until it is opened, the formula results `see` shows are the ones cached before the edit, so in a workbook set to recalculate on open each is marked `?` (`=SUM(B2:C2)→2500?`) and a line under the header says `? = result from before the last edit; recalculated when opened`.
 
-In xlsx and ods, `set` with `41%` or a date like `2025-11-30` is refused unless the cell is already formatted as a percentage or a date. A new cell takes the format of its column or row. A time-only format doesn't count as a date format. Ways out: set the fraction or date serial (`0.41`, `45991`), quote the value to store it as text (`'41%'`), or format the cell first.
+In xlsx and ods, `set` with `41%` or a date like `2025-11-30` is refused unless the cell is already formatted as a percentage or a date. A new cell takes the format of its column or row. A time-only format doesn't count as a date format. A cell with no style of its own (and no row or column style) takes the style of the nearest cell above it in the same column, looking through the next 20 non-empty rows up, whose format is a date (for a date) or a percentage (for a percentage), like Excel's "extend list formats". The reply says `· s1.F4 took the date format of s1.F3`. Only the cell's style reference is set; the styles part is never changed. With no such cell above, the value is refused as before. Ways out: set the fraction or date serial (`0.41`, `45991`), quote the value to store it as text (`'41%'`), or format the cell first.
 
 **pptx**
 
@@ -109,7 +109,7 @@ The same ops and refs as docx. `style` only changes between heading levels (`sty
 
 The same ops and refs as xlsx, with these differences:
 
-- `set` on a percentage or date follows the xlsx rule above: `set s1.B3 41%` is refused on a plain cell, but `set s1.B3 '41%'` stores the text.
+- `set` on a percentage or date follows the xlsx rule above: `set s1.B3 41%` is refused on a plain cell, but `set s1.B3 '41%'` stores the text. A cell that shows as General (no number format, or a number style with no decimals set) takes the style name of the nearest suitable cell above it, within 20 non-empty rows, with the same `· ... took the date format of ...` note.
 - `set` takes one cell at a time. A merged cell is set through its top-left cell.
 - An edit drops the cached results of formulas that can depend on it, so the saved file has no stale numbers. The reply says `· formulas recalculate on open`. An opt-in test in [tests/odf.rs](tests/odf.rs) (`cargo test -- --ignored`) checks that LibreOffice recalculates them on open.
 

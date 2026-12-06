@@ -308,6 +308,131 @@ fn xlsx_a_time_only_format_refuses_a_date_and_custom_formats_are_accepted() {
 }
 
 #[test]
+fn xlsx_a_new_date_takes_the_format_of_the_dated_cell_above() {
+    // F4 does not exist, and neither its row nor column has a style: the
+    // nearest cell above it (F3) is a date, so F4 gets its style.
+    let e = edit(XLSX, "set s1.F4 2025-12-05");
+    assert_eq!(
+        e.reply,
+        "+ s1.F4 2025-12-05\n· s1.F4 took the date format of s1.F3\n· formulas recalculate on open\nsaved book.xlsx"
+    );
+    assert_eq!(e.changed_parts(), set(&["xl/worksheets/sheet1.xml", "xl/workbook.xml"]));
+    e.assert_untouched_raw();
+    // Only the new cell's bytes changed: styles.xml is not among the parts.
+    e.assert_confined("xl/worksheets/sheet1.xml", "row");
+    let sheet = String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    assert!(sheet.contains("<c r=\"F4\" s=\"2\"><v>45996</v></c>"), "{sheet}");
+    assert!(e.see_after.iter().any(|l| l.starts_with("A4 East|700|820|") && l.ends_with("|2025-12-05")), "{:?}", e.see_after);
+    // The cell above was already a date: it needs no note.
+    let e = edit(XLSX, "set s1.F3 2026-01-15");
+    assert!(!e.reply.contains("took the"), "{}", e.reply);
+}
+
+#[test]
+fn xlsx_a_new_percent_takes_the_format_of_the_percent_cell_above() {
+    // E9 has no style; the nearest cell above it that has content is E5.
+    let e = edit(XLSX, "set s1.E9 12%");
+    assert!(e.reply.starts_with("+ s1.E9 12.0%\n· s1.E9 took the percent format of s1.E5\n"), "{}", e.reply);
+    e.assert_untouched_raw();
+    let sheet = String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    assert!(sheet.contains("<c r=\"E9\" s=\"1\"><v>0.12</v></c>"), "{sheet}");
+}
+
+#[test]
+fn xlsx_an_existing_unstyled_cell_gets_only_the_style_attribute() {
+    // F4 exists but has no style: it gets s="2" and nothing else about it changes.
+    let src = std::fs::read(XLSX).unwrap();
+    let bytes = common::stress::rezip(
+        &src,
+        |name, data| match name {
+            "xl/worksheets/sheet1.xml" => {
+                let t = String::from_utf8(data).unwrap();
+                let t2 = t.replacen("</c></row><row r=\"5\"", "</c><c r=\"F4\"/></row><row r=\"5\"", 1);
+                assert!(t2 != t, "fixture row 4 not found");
+                t2.into_bytes()
+            }
+            _ => data,
+        },
+        Vec::new(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty-f4.xlsx");
+    std::fs::write(&path, bytes).unwrap();
+    let f = path.to_str().unwrap();
+    let e = edit(f, "set s1.F4 2025-12-05");
+    assert!(e.reply.starts_with("+ s1.F4 2025-12-05\n· s1.F4 took the date format of s1.F3\n"), "{}", e.reply);
+    e.assert_confined("xl/worksheets/sheet1.xml", "c");
+    let sheet = String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    assert!(sheet.contains("<c r=\"F4\" s=\"2\"><v>45996</v></c>"), "{sheet}");
+}
+
+#[test]
+fn xlsx_extended_formats_are_named_once_per_source_cell() {
+    let e = edit(XLSX, "set s1.F4 2025-12-05; set s1.F5 2025-12-06; set s1.F6 2025-12-07; set s1.F7 2025-12-08; set s1.F9 2025-12-09");
+    assert!(
+        e.reply.contains("\n· s1.F4, s1.F5, s1.F6 and 2 more took the date format of s1.F3\n"),
+        "{}",
+        e.reply
+    );
+    assert_eq!(e.reply.matches("took the").count(), 1, "{}", e.reply);
+}
+
+#[test]
+fn xlsx_no_suitable_cell_above_keeps_the_refusal() {
+    // Column F holds dates but no percentages, column E percentages but no dates.
+    assert_unchanged_on_error(XLSX, "set s1.F9 41%", "isn't formatted as a percentage");
+    assert_unchanged_on_error(XLSX, "set s1.E9 2025-12-31", "isn't formatted as a date");
+    // Nothing above in these columns at all.
+    assert_unchanged_on_error(XLSX, "set s1.B9 2025-12-31", "isn't formatted as a date");
+    assert_unchanged_on_error(XLSX, "set Data!C9 2025-12-31", "isn't formatted as a date");
+    assert_unchanged_on_error(XLSX, "set s1.G9 41%", "isn't formatted as a percentage");
+    // A cell with a style of its own keeps it, and the refusal.
+    assert_unchanged_on_error(XLSX, "set s1.F1 2025-12-31", "isn't formatted as a date");
+    // Plain numbers and text never look for a format.
+    let e = edit(XLSX, "set s1.F9 5; set s1.F10 'x'");
+    assert!(!e.reply.contains("took the"), "{}", e.reply);
+}
+
+#[test]
+fn xlsx_a_column_or_row_style_stops_the_lookup() {
+    // G is a percent column, H a date column: they decide, as before, and a
+    // date above G (or a percent above H) is not borrowed.
+    let (_d, f) = styled_xlsx();
+    assert_unchanged_on_error(&f, "set s1.G9 2025-12-31", "isn't formatted as a date");
+    assert_unchanged_on_error(&f, "set s1.H9 41%", "isn't formatted as a percentage");
+}
+
+/// book.xlsx with `n` extra rows (9, 10, ...) that each hold one number in A.
+fn xlsx_with_rows(n: u32) -> (tempfile::TempDir, String) {
+    let src = std::fs::read(XLSX).unwrap();
+    let rows: String = (9..9 + n).map(|r| format!("<row r=\"{r}\"><c r=\"A{r}\"><v>1</v></c></row>")).collect();
+    let bytes = common::stress::rezip(
+        &src,
+        |name, data| match name {
+            "xl/worksheets/sheet1.xml" => String::from_utf8(data).unwrap().replacen("</sheetData>", &format!("{rows}</sheetData>"), 1).into_bytes(),
+            _ => data,
+        },
+        Vec::new(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.xlsx");
+    std::fs::write(&path, bytes).unwrap();
+    let p = path.to_str().unwrap().to_string();
+    (dir, p)
+}
+
+#[test]
+fn xlsx_the_format_lookup_stops_after_twenty_non_empty_rows() {
+    // Rows 9..=23 plus 8, 5, 4 and 3 are 19 non-empty rows above F30: F3 is in reach.
+    let (_d, f) = xlsx_with_rows(15);
+    let e = edit(&f, "set s1.F30 2025-12-05");
+    assert!(e.reply.contains("· s1.F30 took the date format of s1.F3"), "{}", e.reply);
+    // With three more rows F3 is the 22nd one up, so there is nothing to borrow.
+    let (_d, f) = xlsx_with_rows(18);
+    assert_unchanged_on_error(&f, "set s1.F30 2025-12-05", "isn't formatted as a date");
+}
+
+#[test]
 fn xlsx_shared_formula_children_are_editable() {
     // D2:D5 is one shared formula; D3 and D4 are its children.
     let e = edit(XLSX, "set s1.D3 0; clear s1.D4");
@@ -329,6 +454,52 @@ fn xlsx_see_reads_formats_and_shared_formulas() {
     assert!(out.contains("s3 \"Hidden\" hidden A1"));
     let cell = filecrew::see(Path::new(XLSX), &SeeOpts { focus: Some("s1.E2".into()), ..Default::default() }).unwrap();
     assert!(cell.starts_with("s1.E2 =D2/SUM($D$2:$D$5) 35.1% number raw 0.35"), "{cell}");
+}
+
+// ---------- stale formula results ----------
+
+#[test]
+fn xlsx_see_marks_cached_results_after_an_edit() {
+    let e = edit(XLSX, "set s1.C2 1350");
+    // The saved file recalculates on open, so every formula result `see`
+    // shows is the one cached before the edit, and says so.
+    assert_eq!(e.see_after[1], "? = result from before the last edit; recalculated when opened", "{:?}", e.see_after);
+    assert!(e.see_after.contains(&"A2 North|1200|1350|=SUM(B2:C2)→2500?|=D2/SUM($D$2:$D$5)→35.1%?|=DATE(2025,11,30)→2025-11-30?".to_string()), "{:?}", e.see_after);
+    // One note line, whatever the number of marks; values that are not formulas get none.
+    assert_eq!(e.see_after.iter().filter(|l| l.starts_with("? = ")).count(), 1);
+    assert!(e.see_after.contains(&"A3 South|900|950|=SUM(B3:C3)→1850?|=D3/SUM($D$2:$D$5)→26.0%?|2025-12-01".to_string()), "{:?}", e.see_after);
+    let (_dir, path) = tmp_copy(XLSX);
+    filecrew::run_do(&path, "set s1.C2 1350", &DoOpts { dry: false, out: None }).unwrap();
+    // Zoomed views carry the mark and the note too, under their first line.
+    let sheet = filecrew::see(&path, &SeeOpts { focus: Some("s1".into()), ..Default::default() }).unwrap();
+    assert!(sheet.lines().nth(1).unwrap().starts_with("? = result from before"), "{sheet}");
+    let cell = filecrew::see(&path, &SeeOpts { focus: Some("s1.D2".into()), ..Default::default() }).unwrap();
+    assert_eq!(cell, "s1.D2 =SUM(B2:C2) 2500? number\n? = result from before the last edit; recalculated when opened");
+    // A sheet without formulas shows no marks and no note.
+    let data = filecrew::see(&path, &SeeOpts { focus: Some("s2".into()), ..Default::default() }).unwrap();
+    assert!(!data.contains('?'), "{data}");
+}
+
+#[test]
+fn xlsx_see_of_an_unedited_workbook_has_no_marks() {
+    let out = filecrew::see(Path::new(XLSX), &SeeOpts { full: true, ..Default::default() }).unwrap();
+    assert!(!out.contains('?'), "{out}");
+    let cell = filecrew::see(Path::new(XLSX), &SeeOpts { focus: Some("s1.D2".into()), ..Default::default() }).unwrap();
+    assert_eq!(cell, "s1.D2 =SUM(B2:C2) 2500 number");
+}
+
+#[test]
+fn xlsx_the_saved_bytes_do_not_depend_on_the_mark() {
+    // Marks are display only: an edit that already set fullCalcOnLoad does
+    // not change the file again.
+    let (_dir, path) = tmp_copy(XLSX);
+    let o = DoOpts { dry: false, out: None };
+    filecrew::run_do(&path, "set s1.C2 1350", &o).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    filecrew::see(&path, &SeeOpts::default()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let r = filecrew::run_do(&path, "set s1.C3 1000", &o).unwrap();
+    assert_eq!(r, "~ s1.C3 1000\nsaved book.xlsx");
 }
 
 // ---------- Office itself (run with `cargo test -- --ignored`, needs Word and Excel) ----------

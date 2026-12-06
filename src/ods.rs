@@ -11,7 +11,7 @@
 //! an edit the cached values of the formulas that can depend on it are
 //! stripped (see [`plan`]); the reply says so.
 
-use crate::odf::{self, DataKind, Ns, Styles, child, copy_retagged, is, open_tag, retag};
+use crate::odf::{self, DataKind, DataStyle, Ns, Styles, child, copy_retagged, is, open_tag, retag};
 use crate::pkg::{Changes, Package};
 use crate::script::{Arg, Op};
 use crate::text::{Range, addr, days_in_month, parse_cell, parse_range, show_str};
@@ -1038,6 +1038,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut wrote_formula = false;
     let mut stripped = false;
+    let mut took: Vec<crate::Took> = Vec::new();
     let mut live: BTreeMap<usize, Vec<&Change>> = BTreeMap::new();
     for (&si, sheet) in &sheets {
         let mine: Vec<&Change> = changes.iter().filter(|c| c.sheet == si).collect();
@@ -1068,11 +1069,13 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
         let ed = sheet_patches(&book, sheet, &live[&si], &drop, true)?;
         wrote_formula |= ed.wrote_formula;
         stripped |= ed.stripped;
+        took.extend(ed.took);
         patches.extend(ed.patches);
         lines.extend(ed.lines);
     }
     lines.sort_by_key(|(op, _)| *op);
     let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+    lines.extend(crate::took_notes(took));
     if patches.is_empty() {
         return Ok(Plan { lines, changes: Changes::default() });
     }
@@ -1248,6 +1251,8 @@ struct SheetEdit {
     lines: Vec<(usize, String)>,
     wrote_formula: bool,
     stripped: bool,
+    /// Cells that took a date or percent format from the cell above.
+    took: Vec<crate::Took>,
 }
 
 /// The data style kind of the cell a change lands on.
@@ -1265,6 +1270,66 @@ fn effective_style(book: &Book, sheet: &Sheet, r: u32, c: u32) -> Option<String>
         }
     }
     sheet.col_style(c).map(str::to_string)
+}
+
+/// Does a cell showing `data` display `v` as written? Only a percentage or a
+/// date needs a particular format.
+fn suits(v: &NewVal, data: Option<DataStyle>) -> bool {
+    match v {
+        NewVal::Percent(_) => data.is_some_and(|d| d.kind == DataKind::Percent),
+        NewVal::Date(_) => data.is_some_and(|d| matches!(d.kind, DataKind::Date { .. })),
+        _ => true,
+    }
+}
+
+/// How many non-empty rows above a cell are searched for a format to extend.
+const FORMAT_LOOKUP_ROWS: usize = 20;
+
+/// Spreadsheet-style "extend list formats": a date or percentage typed into a
+/// cell that shows as plain General (no data style, or a number style with no
+/// decimals set, as LibreOffice writes for a cell nobody formatted) takes the
+/// style of the nearest cell above it in the same column whose data style
+/// suits the value, looking through the next [`FORMAT_LOOKUP_ROWS`] non-empty
+/// rows up. Returns that style's name and the source row. Only the cell's
+/// `table:style-name` changes; no style is added or edited.
+fn extend_format(book: &Book, sheet: &Sheet, ch: &Change, own: Option<DataStyle>) -> Option<(String, u32)> {
+    if own.is_some_and(|d| d.kind != DataKind::Number || d.decimals.is_some()) {
+        return None; // a format somebody chose: keep it, and refuse
+    }
+    let above = sheet.rows.partition_point(|x| x.r1 < ch.row);
+    let mut seen = 0;
+    for row in sheet.rows[..above].iter().rev() {
+        if !row.cells.iter().any(|cr| book.has_content(cr.node)) {
+            continue;
+        }
+        seen += 1;
+        if seen > FORMAT_LOOKUP_ROWS {
+            break;
+        }
+        let Some(cr) = row.cells.iter().find(|x| ch.col >= x.c1 && ch.col <= x.last()) else { continue };
+        if !book.has_content(cr.node) {
+            continue;
+        }
+        let Some(style) = book.cell_style(cr.node) else { continue };
+        if suits(&ch.val, book.styles.data_style("table-cell", style).copied()) {
+            return Some((style.to_string(), row.last().min(ch.row - 1)));
+        }
+    }
+    None
+}
+
+/// The style a change lands on, and the style lent by the cell above (with
+/// that cell's row) when the cell had none that suits the value.
+fn landing(book: &Book, sheet: &Sheet, ch: &Change) -> (Option<String>, Option<(String, u32)>) {
+    let own = effective_style(book, sheet, ch.row, ch.col);
+    let data = own.as_deref().and_then(|s| book.styles.data_style("table-cell", s)).copied();
+    if suits(&ch.val, data) {
+        return (own, None);
+    }
+    match extend_format(book, sheet, ch, data) {
+        Some((s, row)) => (Some(s.clone()), Some((s, row))),
+        None => (own, None),
+    }
 }
 
 fn validate(book: &Book, sheet: &Sheet, ch: &Change) -> Result<()> {
@@ -1285,7 +1350,7 @@ fn validate(book: &Book, sheet: &Sheet, ch: &Change) -> Result<()> {
             }
         }
     }
-    let data = effective_style(book, sheet, r, c).and_then(|s| book.styles.data_style("table-cell", &s).copied());
+    let data = landing(book, sheet, ch).0.and_then(|s| book.styles.data_style("table-cell", &s).copied());
     match &ch.val {
         NewVal::Percent(x) if !data.is_some_and(|d| d.kind == DataKind::Percent) => {
             bail!("{label} isn't formatted as a percentage, so the value would not display as one; set the fraction {x} or format the cell first")
@@ -1307,7 +1372,8 @@ fn validate(book: &Book, sheet: &Sheet, ch: &Change) -> Result<()> {
 fn new_cell(cx: &Ctx, ch: &Change, existing: Option<usize>) -> Result<(String, Option<String>)> {
     let Ctx { book, sheet, drop, .. } = *cx;
     let (o, t, tx) = (&book.ns.office, &book.ns.table, &book.ns.text);
-    let data = effective_style(book, sheet, ch.row, ch.col).and_then(|s| book.styles.data_style("table-cell", &s).copied());
+    let (style, lent) = landing(book, sheet, ch);
+    let data = style.and_then(|s| book.styles.data_style("table-cell", &s).copied());
     let calc = |ty: &str| book.ns.calcext.as_ref().map(|c| (format!("{c}value-type"), ty.to_string()));
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut paras: Vec<String> = Vec::new();
@@ -1356,6 +1422,9 @@ fn new_cell(cx: &Ctx, ch: &Change, existing: Option<usize>) -> Result<(String, O
             shown = Some(format!("={f}"));
         }
         NewVal::Clear => {}
+    }
+    if let Some((name, _)) = &lent {
+        attrs.push((format!("{t}style-name"), name.clone()));
     }
     // Text paragraphs: the string case is already XML, the rest plain text.
     let is_str = matches!(ch.val, NewVal::Str(_));
@@ -1515,6 +1584,14 @@ fn edit_cell(cx: &Ctx, ch: &Change, existing: Option<usize>, body: &mut String, 
     let (xml, shown) = new_cell(cx, ch, existing).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
     body.push_str(&xml);
     out.wrote_formula |= matches!(ch.val, NewVal::Formula(_));
+    if let (_, Some((_, from))) = landing(book, sheet, ch) {
+        out.took.push(crate::Took {
+            op: ch.op,
+            cell: label.clone(),
+            kind: if matches!(ch.val, NewVal::Percent(_)) { "percent" } else { "date" },
+            from: format!("s{}.{}", sheet.idx + 1, addr(from, ch.col)),
+        });
+    }
     let line = match (&ch.val, shown) {
         (NewVal::Clear, _) => format!("- {label}"),
         (_, Some(s)) => format!("{} {label} {s}", if had { "~" } else { "+" }),
@@ -1544,7 +1621,7 @@ fn live_changes<'c>(book: &Book, sheet: &Sheet, changes: &[&'c Change]) -> Resul
 /// cells are dropped too (set once any edit anywhere is real).
 fn sheet_patches(book: &Book, sheet: &Sheet, live: &[&Change], drop: &[String], strip: bool) -> Result<SheetEdit> {
     let cx = &Ctx { book, sheet, drop, strip };
-    let mut out = SheetEdit { patches: Vec::new(), lines: Vec::new(), wrote_formula: false, stripped: false };
+    let mut out = SheetEdit { patches: Vec::new(), lines: Vec::new(), wrote_formula: false, stripped: false, took: Vec::new() };
     let op = live.first().map(|c| c.op).unwrap_or(0);
     let mut by_row: BTreeMap<u32, Vec<&Change>> = BTreeMap::new();
     for &ch in live {

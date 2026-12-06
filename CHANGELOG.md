@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- xlsx, ods: a date (`2025-12-05`) or percentage (`41%`) set in a cell with no style of its own (and no row or column style) is accepted when the nearest cell above it in the same column, within the next 20 non-empty rows, is formatted as a date or a percentage, like Excel's "extend list formats". The cell takes that cell's style (`s`, or `table:style-name` in ods; no style is added or edited) and the reply says `· s1.F4 took the date format of s1.F3`. With no such cell above, the value is refused as before. In ods the target must show as General.
+- xlsx `see`: in a workbook set to recalculate on open (every workbook after a `do`), formula results are marked `?` (`=SUM(B2:C2)→2500?`) and a line under the header explains that `?` is a result from before the last edit. Before, `see` printed the old cached number as if it were current. The saved bytes are unchanged. ods already drops cached results on edit, so it shows none.
+
 ## 0.2.0 — 2026-12-06
 
 ### Added

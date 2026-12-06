@@ -547,6 +547,53 @@ fn ods_percent_dates_and_booleans() {
 }
 
 #[test]
+fn ods_a_new_date_or_percent_takes_the_format_of_the_cell_above() {
+    for file in [ODS, ODS_EXCEL] {
+        // F4 and E7 are plain General cells (absent, or in a repeated empty run).
+        let e = edit(file, "set s1.F4 2025-12-05; set s1.E7 12%");
+        let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            e.reply,
+            format!(
+                "+ s1.F4 2025-12-05
++ s1.E7 12.0%
+· s1.F4 took the date format of s1.F3
+· s1.E7 took the percent format of s1.E5
+· formulas recalculate on open
+saved {name}"
+            ),
+            "{file}"
+        );
+        assert_eq!(e.changed_parts(), set(&["content.xml"]), "{file}");
+        e.assert_untouched_raw();
+        let xml = content(&e.after);
+        // Only the cell's style-name moved: ce3 is the date style, ce2 the percent one.
+        let tag = |needle: &str| {
+            let at = xml.find(needle).unwrap_or_else(|| panic!("{file}: no {needle}"));
+            let start = xml[..at].rfind("<table:table-cell").unwrap();
+            xml[start..start + xml[start..].find('>').unwrap()].to_string()
+        };
+        assert!(tag("office:date-value=\"2025-12-05\"").contains("table:style-name=\"ce3\""), "{file}: {xml}");
+        assert!(tag("office:value=\"0.12\"").contains("table:style-name=\"ce2\""), "{file}: {xml}");
+        // Read back: the date shows as a date, the percentage as a percentage.
+        assert!(e.see_after.iter().any(|l| l.starts_with("A4 East|700|820|") && l.ends_with("|2025-12-05")), "{file}: {:?}", e.see_after);
+        assert!(e.see_after.iter().any(|l| l == "E7 12.0%"), "{file}: {:?}", e.see_after);
+    }
+}
+
+#[test]
+fn ods_no_suitable_cell_above_keeps_the_refusal() {
+    // Nothing date-like above in B, nothing percent-like above in F, no date above in E.
+    assert_unchanged_on_error(ODS, "set s1.B9 2025-12-05", "isn't formatted as a date");
+    assert_unchanged_on_error(ODS, "set s1.F9 41%", "isn't formatted as a percentage");
+    assert_unchanged_on_error(ODS, "set s1.E9 2025-12-05", "isn't formatted as a date");
+    assert_unchanged_on_error(ODS_EXCEL, "set s1.B9 2025-12-05", "isn't formatted as a date");
+    assert_unchanged_on_error(ODS_EXCEL, "set s1.F9 41%", "isn't formatted as a percentage");
+    // A cell with a format of its own keeps it: E3 is a percentage cell.
+    assert_unchanged_on_error(ODS, "set s1.E3 2025-12-05", "isn't formatted as a date");
+}
+
+#[test]
 fn ods_set_inside_repeated_cells() {
     // Row 10 is "Flat" and four 5s stored as one repeated cell.
     let before = row_cells(&Edited::part(&entries(&std::fs::read(ODS).unwrap()), CONTENT).data, "Flat");

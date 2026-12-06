@@ -37,6 +37,8 @@ struct Book {
     sst: Vec<String>,
     fmts: Vec<Fmt>,
     date1904: bool,
+    /// `<calcPr fullCalcOnLoad="1">`: cached formula results may be stale.
+    full_calc: bool,
     calc_chain: Option<String>,
 }
 
@@ -74,6 +76,10 @@ impl Book {
         let date1904 = wb
             .child(wb.root, "workbookPr")
             .and_then(|p| wb.node(p).attr("date1904"))
+            .is_some_and(|v| v == "1" || v == "true");
+        let full_calc = wb
+            .child(wb.root, "calcPr")
+            .and_then(|p| wb.node(p).attr("fullCalcOnLoad"))
             .is_some_and(|v| v == "1" || v == "true");
         let mut sst = Vec::new();
         if let Some(bytes) = with_sst
@@ -115,7 +121,7 @@ impl Book {
                 }
             }
         }
-        Ok(Book { calc_chain: pkg::rel_target(&rels, "/calcChain"), wb_part, sheets, sst, fmts, date1904 })
+        Ok(Book { calc_chain: pkg::rel_target(&rels, "/calcChain"), wb_part, sheets, sst, fmts, date1904, full_calc })
     }
 
     fn fmt(&self, s: Option<&str>) -> &Fmt {
@@ -572,11 +578,17 @@ impl<'a> Sheet<'a> {
         })
     }
 
-    fn display(&self, book: &Book, cell: &Cell) -> String {
+    /// `marked` is set when a formula result is shown with its `?` (cached
+    /// result that a recalculation on open may change).
+    fn display(&self, book: &Book, cell: &Cell, marked: &mut bool) -> String {
         let val = self.value(book, cell, true);
         match self.formula(cell) {
             Some(f) => match val {
-                Some(v) if !v.is_empty() => format!("={f}→{v}"),
+                Some(v) if !v.is_empty() => {
+                    let mark = if book.full_calc { "?" } else { "" };
+                    *marked |= book.full_calc;
+                    format!("={f}→{v}{mark}")
+                }
                 _ => format!("={f}"),
             },
             None => val.unwrap_or_default(),
@@ -623,7 +635,7 @@ impl<'a> Sheet<'a> {
 
     /// One line per row: `A2 North|1200|=SUM(B2:C2)→2500`. Gaps of more than
     /// three empty cells start a new `ref value` group on the same line.
-    fn grid(&self, book: &Book, range: Option<Range>, out: &mut Lines, si: usize) {
+    fn grid(&self, book: &Book, range: Option<Range>, out: &mut Lines, si: usize, marked: &mut bool) {
         let Some(area) = range.or_else(|| self.used()) else { return };
         for row in &self.rows {
             let mut live = self.cells[row.cells.clone()]
@@ -649,7 +661,7 @@ impl<'a> Sheet<'a> {
                     Some(_) => line.push_str(&format!("  {} ", addr(c.row, c.col))),
                     None => line.push_str(&format!("{} ", addr(c.row, c.col))),
                 }
-                line.push_str(&self.display(book, c));
+                line.push_str(&self.display(book, c, marked));
                 prev = Some(c.col);
             }
             out.push(&line, Some(&r));
@@ -698,6 +710,7 @@ pub fn see(pkg: &Package, name: &str, opts: &SeeOpts) -> Result<String> {
         }
     };
     let mut left = picked.len();
+    let mut marked = false;
     for i in picked {
         let sr = &book.sheets[i];
         if let Some(kind) = sr.other {
@@ -708,14 +721,14 @@ pub fn see(pkg: &Package, name: &str, opts: &SeeOpts) -> Result<String> {
         let bytes = pkg.read(&sr.part)?;
         let sheet = Sheet::parse(&bytes, pkg, &sr.part)?;
         if let Some((r, c)) = range.and_then(|g| g.single()) {
-            out.push_str(&cell_detail(&sheet, &book, i, r, c));
+            out.push_str(&cell_detail(&sheet, &book, i, r, c, &mut marked));
             continue;
         }
         out.push_str(&sheet.summary(i, sr));
         out.push('\n');
         // Split what's left of the budget evenly over the sheets still to print.
         let mut lines = Lines::new(limit.saturating_sub(out.len()) / left.max(1));
-        sheet.grid(&book, range, &mut lines, i);
+        sheet.grid(&book, range, &mut lines, i, &mut marked);
         let grid = lines.finish(name);
         if !grid.is_empty() {
             out.push_str(&grid);
@@ -726,10 +739,19 @@ pub fn see(pkg: &Package, name: &str, opts: &SeeOpts) -> Result<String> {
     while out.ends_with('\n') {
         out.pop();
     }
+    if marked {
+        // Under the first line (the file header, or the sheet or cell line).
+        let at = out.find('\n').unwrap_or(out.len());
+        out.insert_str(at, &format!("\n{CACHED_NOTE}"));
+    }
     Ok(out)
 }
 
-fn cell_detail(sheet: &Sheet, book: &Book, si: usize, r: u32, c: u32) -> String {
+/// Explains the `?` that `see` puts after a formula result in a workbook that
+/// will be recalculated on open (`fullCalcOnLoad`).
+const CACHED_NOTE: &str = "? = result from before the last edit; recalculated when opened";
+
+fn cell_detail(sheet: &Sheet, book: &Book, si: usize, r: u32, c: u32, marked: &mut bool) -> String {
     let label = format!("s{}.{}", si + 1, addr(r, c));
     let Some(cell) = sheet.cells.iter().find(|x| x.row == r && x.col == c) else {
         return format!("{label} empty\n");
@@ -746,7 +768,12 @@ fn cell_detail(sheet: &Sheet, book: &Book, si: usize, r: u32, c: u32) -> String 
         s.push_str(&format!(" ={f}"));
     }
     match sheet.value(book, cell, false) {
-        Some(v) => s.push_str(&format!(" {v} {t}")),
+        Some(v) => {
+            // A cached formula result in a workbook that recalculates on open.
+            let stale = book.full_calc && sheet.has_formula(cell);
+            *marked |= stale;
+            s.push_str(&format!(" {v}{} {t}", if stale { "?" } else { "" }));
+        }
         None if !sheet.has_formula(cell) => s.push_str(" empty"),
         None => {}
     }
@@ -872,6 +899,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     let mut dropped_formula = false;
     let mut set_formula = false;
     let mut any_formula = book.calc_chain.is_some();
+    let mut took: Vec<crate::Took> = Vec::new();
 
     for &si in &touched {
         let part = &book.sheets[si].part;
@@ -883,6 +911,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
         dropped_formula |= edit.dropped;
         set_formula |= edit.formula;
         lines.extend(edit.lines);
+        took.extend(edit.took);
         if !edit.patches.is_empty() {
             let new = crate::xml::apply(&bytes, edit.patches)?;
             crate::xml::check(&new).context("internal error: edited sheet doesn't parse")?;
@@ -891,6 +920,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     }
     lines.sort_by_key(|(op, _)| *op);
     let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+    lines.extend(crate::took_notes(took));
     if out.replaced.is_empty() {
         return Ok(Plan { lines, changes: out });
     }
@@ -932,6 +962,8 @@ struct SheetEdit {
     dropped: bool,
     /// A formula was written.
     formula: bool,
+    /// Cells that took a date or percent format from the cell above.
+    took: Vec<crate::Took>,
 }
 
 fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> Result<SheetEdit> {
@@ -939,7 +971,7 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
     let Some(sd) = sheet.sheet_data else { bail!("s{} has no sheetData", si + 1) };
     let cellmap: HashMap<(u32, u32), &Cell> = sheet.cells.iter().map(|c| ((c.row, c.col), c)).collect();
     let rowmap: HashMap<u32, &Row> = sheet.rows.iter().map(|r| (r.r, r)).collect();
-    let mut edit = SheetEdit { patches: Vec::new(), lines: Vec::new(), dropped: false, formula: false };
+    let mut edit = SheetEdit { patches: Vec::new(), lines: Vec::new(), dropped: false, formula: false, took: Vec::new() };
     // New cells, grouped by row, each as (col, xml).
     let mut row_inserts: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
     let mut new_rows: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
@@ -954,26 +986,47 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
         edit.formula |= matches!(ch.val, NewVal::Formula(_));
         if let Some(cell) = cellmap.get(&(ch.row, ch.col)) {
             let n = sheet.doc.node(cell.node);
-            need_format(book, &label, &ch.val, n.attr_exact("s")).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
+            // A cell with no style of its own takes the format of the one above.
+            let own = n.attr_exact("s").filter(|s| *s != "0");
+            let lent = if own.is_none() && !suits(&ch.val, book.fmt(None)) {
+                extend_format(sheet, book, ch.row, ch.col, &ch.val)
+            } else {
+                None
+            };
+            let style = lent.as_ref().map(|(s, _)| s.as_str()).or(n.attr_exact("s"));
+            need_format(book, &label, &ch.val, style).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
             let had = sheet.has_content(cell);
             edit.dropped |= sheet.has_formula(cell);
             if matches!(ch.val, NewVal::Clear) && !had {
                 continue;
             }
             // Keep the style and other attributes; t/vm/cm describe the old value.
-            let keep: Vec<(String, String)> = n
+            let mut keep: Vec<(String, String)> = n
                 .attrs
                 .iter()
                 .filter(|(k, _)| !matches!(*k, "r" | "t" | "vm" | "cm"))
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
+            if let Some((s, from)) = &lent {
+                match keep.iter_mut().find(|(k, _)| k == "s") {
+                    Some(kv) => kv.1 = s.clone(),
+                    None => keep.push(("s".to_string(), s.clone())),
+                }
+                edit.took.push(took(si, ch, *from));
+            }
             edit.patches.push(Patch::replace(n, cell_xml(x, &a, &keep, &ch.val), ch.op));
-            edit.lines.push((ch.op, change_line(book, &label, &ch.val, n.attr_exact("s"), had)));
+            edit.lines.push((ch.op, change_line(book, &label, &ch.val, style, had)));
         } else {
             if matches!(ch.val, NewVal::Clear) {
                 continue;
             }
-            let style = default_style(sheet, &rowmap, ch.row, ch.col);
+            let mut style = default_style(sheet, &rowmap, ch.row, ch.col);
+            if style.is_none() && !suits(&ch.val, book.fmt(None)) {
+                if let Some((s, from)) = extend_format(sheet, book, ch.row, ch.col, &ch.val) {
+                    edit.took.push(took(si, ch, from));
+                    style = Some(s);
+                }
+            }
             need_format(book, &label, &ch.val, style.as_deref()).with_context(|| format!("op {} `{}`", ch.op + 1, ch.source))?;
             let keep: Vec<(String, String)> = style.iter().map(|s| ("s".to_string(), s.clone())).collect();
             let xml = cell_xml(x, &a, &keep, &ch.val);
@@ -1036,6 +1089,16 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
     Ok(edit)
 }
 
+fn took(si: usize, ch: &Change, from_row: u32) -> crate::Took {
+    let kind = if matches!(ch.val, NewVal::Percent(_)) { "percent" } else { "date" };
+    crate::Took {
+        op: ch.op,
+        cell: format!("s{}.{}", si + 1, addr(ch.row, ch.col)),
+        kind,
+        from: format!("s{}.{}", si + 1, addr(from_row, ch.col)),
+    }
+}
+
 fn validate(sheet: &Sheet, r: u32, c: u32, label: &str) -> Result<()> {
     if let Some(g) = sheet.arrays.iter().find(|g| g.contains(r, c)) {
         bail!("{label} is part of array formula {}; editing array formulas isn't supported yet", g.show());
@@ -1091,19 +1154,61 @@ fn cell_xml(x: &str, a: &str, keep: &[(String, String)], v: &NewVal) -> String {
     }
 }
 
+/// Does number format `f` display `v` as written? Only a percentage or a
+/// date needs a particular format.
+fn suits(v: &NewVal, f: &Fmt) -> bool {
+    match v {
+        NewVal::Percent(_) => matches!(f, Fmt::Percent(_)),
+        NewVal::Date(_) => matches!(f, Fmt::Date { date: true, .. }),
+        _ => true,
+    }
+}
+
 /// `41%` and dates are stored as plain numbers, so they only read back right
 /// in a cell that is already formatted for them. Refuse otherwise rather than
 /// store 0.41 or 45991 silently (styles.xml is never touched).
 fn need_format(book: &Book, label: &str, v: &NewVal, style: Option<&str>) -> Result<()> {
-    match (v, book.fmt(style)) {
-        (NewVal::Percent(x), f) if !matches!(f, Fmt::Percent(_)) => {
+    if suits(v, book.fmt(style)) {
+        return Ok(());
+    }
+    match v {
+        NewVal::Percent(x) => {
             bail!("{label} isn't formatted as a percentage, so the value would not display as one; set the fraction {x} or format the cell first")
         }
-        (NewVal::Date(_), f) if !matches!(f, Fmt::Date { date: true, .. }) => {
-            bail!("{label} isn't formatted as a date; quote the value to store it as text, or format the cell first")
-        }
-        _ => Ok(()),
+        _ => bail!("{label} isn't formatted as a date; quote the value to store it as text, or format the cell first"),
     }
+}
+
+/// How many non-empty rows above a cell are searched for a format to extend.
+const FORMAT_LOOKUP_ROWS: usize = 20;
+
+/// Excel's "extend list formats": a date or percentage typed into a cell with
+/// no style of its own takes the style of the nearest cell above it in the
+/// same column whose number format suits the value. Looks through the next
+/// [`FORMAT_LOOKUP_ROWS`] non-empty rows up; returns the style index and that
+/// cell's row. Only a cell's `s` attribute is copied: styles.xml is untouched.
+fn extend_format(sheet: &Sheet, book: &Book, r: u32, c: u32, v: &NewVal) -> Option<(String, u32)> {
+    if matches!(v, NewVal::Num(_) | NewVal::Str(_) | NewVal::Bool(_) | NewVal::Formula(_) | NewVal::Clear) {
+        return None;
+    }
+    let above = sheet.rows.partition_point(|row| row.r < r);
+    let mut seen = 0;
+    for row in sheet.rows[..above].iter().rev() {
+        let cells = &sheet.cells[row.cells.clone()];
+        if !cells.iter().any(|x| sheet.has_content(x)) {
+            continue;
+        }
+        seen += 1;
+        if seen > FORMAT_LOOKUP_ROWS {
+            break;
+        }
+        let Some(cell) = cells.iter().find(|x| x.col == c && sheet.has_content(x)) else { continue };
+        let style = sheet.doc.node(cell.node).attr_exact("s").filter(|s| *s != "0");
+        if let Some(s) = style.filter(|s| suits(v, book.fmt(Some(s)))) {
+            return Some((s.to_string(), row.r));
+        }
+    }
+    None
 }
 
 fn change_line(book: &Book, label: &str, v: &NewVal, style: Option<&str>, had: bool) -> String {
