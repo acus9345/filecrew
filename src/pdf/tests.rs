@@ -13,6 +13,10 @@ const STREAM: &str = "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Length 0>>\ns
 #[derive(Default)]
 struct Doc<'a> {
     top: &'a str,
+    /// More keys for the page dictionary (object 3).
+    page: &'a str,
+    /// More page references after `3 0 R` in the page tree's `/Kids`.
+    kids: &'a str,
     acro: &'a str,
     catalog: &'a str,
     trailer: &'a str,
@@ -28,8 +32,8 @@ impl Doc<'_> {
         );
         let mut objs: Vec<(u32, String)> = vec![
             (1, catalog),
-            (2, "<</Type/Pages/Kids[3 0 R]/Count 1>>".into()),
-            (3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>".into()),
+            (2, format!("<</Type/Pages/Kids[3 0 R {}]/Count {}>>", self.kids, 1 + self.kids.matches(" R").count())),
+            (3, format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]{}>>", self.page)),
             (5, HELV.into()),
             (6, STREAM.into()),
             (7, STREAM.into()),
@@ -83,9 +87,11 @@ fn fail(bytes: &[u8], ops: &str) -> String {
     }
 }
 
+/// The `see` lines about the form: the page text lines (`pg1 ...` and the
+/// indented text under it) are left out; `page_text` tests those.
 fn see_all(bytes: &[u8]) -> Vec<String> {
     let opts = SeeOpts { full: true, ..Default::default() };
-    see(bytes, "t.pdf", &opts).unwrap().lines().map(str::to_string).collect()
+    see(bytes, "t.pdf", &opts).unwrap().lines().filter(|l| !l.starts_with("pg") && !l.starts_with("  ")).map(str::to_string).collect()
 }
 
 /// `from` replaced by `to` in the bytes (the files have a binary comment, so not a `String`).
@@ -385,7 +391,7 @@ fn file_level_refusals() {
     // Blank the AcroForm out without moving any byte.
     let acro = "/AcroForm<</Fields[]/DR<</Font<</Helv 5 0 R>>>>/DA(/Helv 10 Tf 0 g)>>";
     let none = replace(&none, acro, &" ".repeat(acro.len()));
-    assert_eq!(see(&none, "n.pdf", &SeeOpts::default()).unwrap(), "n.pdf pdf 1 page, 0 form fields");
+    assert_eq!(see(&none, "n.pdf", &SeeOpts::default()).unwrap(), "n.pdf pdf 1 page, 0 form fields\npg1 no text");
     assert!(fail(&none, "set a b").contains("no form fields"));
 }
 
@@ -1589,4 +1595,191 @@ fn a_failed_object_stream_is_not_inflated_again() {
     }
     // Sixteen more reads cost a lookup each, not sixteen inflates.
     assert!(t.elapsed() < once, "first {once:?}, then {:?}", t.elapsed());
+}
+
+// ---- page text ----
+
+/// A stream object with `dict` keys and `data`.
+fn stream(dict: &str, data: &str) -> String {
+    format!("<<{dict}/Length {}>>\nstream\n{data}\nendstream", data.len())
+}
+
+const TOUNICODE: &str = "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0048> <0002> <0069> endbfchar 1 beginbfrange <0010> <0012> <4E2D> endbfrange";
+
+/// One page drawing text in a WinAnsi Helvetica (F1), a composite font with
+/// a ToUnicode map (F2), a Type 1 font with /Differences (F3), and through a
+/// form XObject; plus a second page with nothing on it.
+fn text_doc() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 20 180 Td (Caf\\351 au lait) Tj 0 -14 Td [(Hel) 10 (lo) -400 (there)] TJ ET \
+                   BI /W 1 /H 1 /BPC 8 /CS /G ID \x01 EI \
+                   BT /F2 10 Tf 1 0 0 1 20 140 Tm <00010002> Tj <001000110012> Tj <0099> Tj ET \
+                   q 1 0 0 1 0 -40 cm /X1 Do Q /X1 Do /Loop Do \
+                   BT /F3 10 Tf 20 60 Td <0102> Tj T* ET";
+    let x1 = stream("/Type/XObject/Subtype/Form/BBox[0 0 200 200]/Resources<</Font<</F1 5 0 R>>>>", "BT /F1 9 Tf 20 120 Td (In a form) Tj ET");
+    let lp = stream("/Type/XObject/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</Loop 24 0 R>>>>", "/Loop Do");
+    let page = "/Contents 20 0 R/Resources<</Font<</F1 5 0 R/F2 21 0 R/F3 26 0 R>>/XObject<</X1 23 0 R/Loop 24 0 R>>>>";
+    let doc = Doc {
+        page,
+        kids: "30 0 R",
+        objs: vec![
+            (20, Box::leak(stream("", content).into_boxed_str())),
+            (21, "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/DW 500/W[1 [600 300]]>>]/ToUnicode 22 0 R>>"),
+            (22, Box::leak(stream("", TOUNICODE).into_boxed_str())),
+            (23, Box::leak(x1.into_boxed_str())),
+            (24, Box::leak(lp.into_boxed_str())),
+            (26, "<</Type/Font/Subtype/Type1/BaseFont/Y/Encoding<</Differences[1/f_i/uni00E9]>>>>"),
+            (30, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"),
+        ],
+        ..Default::default()
+    };
+    doc.build()
+}
+
+#[test]
+fn page_text_reads_fonts_layout_and_xobjects() {
+    let b = text_doc();
+    let got = see(&b, "t.pdf", &SeeOpts::default()).unwrap();
+    assert_eq!(
+        got,
+        "t.pdf pdf 2 pages, 0 form fields\n\
+         pg1 (1 character without a Unicode map left out)\n\
+         \x20 Café au lait\n\
+         \x20 Hello there\n\
+         \x20 Hi中丮丯\n\
+         \x20 In a form\n\
+         \x20 In a form\n\
+         \x20 fié\n\
+         pg2 no text"
+            .replace("\\x20", " ")
+    );
+}
+
+#[test]
+fn page_refs_zoom_and_continue() {
+    let b = text_doc();
+    let zoom = |r: &str, budget: usize| see(&b, "t.pdf", &SeeOpts { focus: Some(r.into()), budget, ..Default::default() });
+    assert_eq!(zoom("pg2", 4000).unwrap(), "pg2 no text");
+    assert_eq!(zoom("PG1.l3:pg2", 4000).unwrap(), "pg1 from line 3\n  Hi中丮丯\n  In a form\n  In a form\n  fié\npg2 no text");
+    // A small budget points at the next line to read, through the last page.
+    let cut = zoom("pg1:pg2", 79).unwrap();
+    assert!(cut.ends_with("… +5 more; see t.pdf pg1.l3:pg2 or --full"), "{cut}");
+    let tree = see(&b, "t.pdf", &SeeOpts { budget: 100, ..Default::default() }).unwrap();
+    assert!(tree.ends_with("; see t.pdf pg1.l2:pg2 or --full"), "{tree}");
+    for bad in ["pg3", "pg0", "pg2:pg1", "pg1:pg9"] {
+        let e = zoom(bad, 4000).unwrap_err().to_string();
+        assert!(e.contains("this PDF has 2 pages"), "{bad}: {e}");
+    }
+    assert!(zoom("pg1.l0", 4000).is_err());
+    // Page text is still not editable.
+    assert!(fail(&b, "sub pg1 'Hello' 'Bye'").contains("not supported"));
+}
+
+#[test]
+fn page_text_survives_hostile_content() {
+    let b = text_doc();
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let marks = b"<>[]()/ \n0123456789%#\\RTjTJTfDocmBTETqQ";
+    let start = b.windows(8).position(|w| w == b"20 0 obj").unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..3000 {
+        let mut x = b.clone();
+        for _ in 0..1 + rng.next() % 6 {
+            let at = start + (rng.next() % (x.len() - start) as u64) as usize;
+            x[at] = if rng.next().is_multiple_of(2) { marks[(rng.next() % marks.len() as u64) as usize] } else { rng.next() as u8 };
+        }
+        let _ = see(&x, "h.pdf", &SeeOpts { full: true, ..Default::default() });
+    }
+    assert!(t0.elapsed().as_secs() < 60, "fuzzing took {:?}", t0.elapsed());
+    // A form XObject that draws itself many times over is bounded.
+    let fan = stream("/Type/XObject/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</A 40 0 R/B 41 0 R>>/Font<</F1 5 0 R>>>>", &"/B Do (x) Tj ".repeat(50));
+    let fan2 = stream("/Type/XObject/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</A 40 0 R>>/Font<</F1 5 0 R>>>>", &"/A Do ".repeat(50));
+    let doc = Doc {
+        page: "/Contents 20 0 R/Resources<</XObject<</A 40 0 R>>>>",
+        objs: vec![
+            (20, Box::leak(stream("", "/A Do /A Do").into_boxed_str())),
+            (40, Box::leak(fan.into_boxed_str())),
+            (41, Box::leak(fan2.into_boxed_str())),
+        ],
+        ..Default::default()
+    }
+    .build();
+    let t0 = std::time::Instant::now();
+    let _ = see(&doc, "f.pdf", &SeeOpts { full: true, ..Default::default() }).unwrap();
+    assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+}
+
+#[test]
+fn a_key_repeated_with_the_same_value_is_read_and_cleaned_up_on_edit() {
+    // A radio parent and a text field that repeat keys the way Edge does,
+    // and a widget whose /AP repeats too.
+    let radio = "<</FT/Btn/Ff 49152/T(r)/Kids[12 0 R]/V/a/FT/Btn/V/a>>";
+    let k1 = "<</Parent 11 0 R/Subtype/Widget/Rect[0 20 10 30]/AS/a/AP<</N<</a 6 0 R/Off 7 0 R>>>>/AS/a>>";
+    let text = "<</Type/Annot/Subtype/Widget/FT/Tx/T(t)/Rect[10 10 110 30]/V(old)/AP<</N 6 0 R>>/AP<</N 6 0 R>>/V (old)>>";
+    let b = Doc { top: "11 0 R 13 0 R", objs: vec![(11, radio), (12, k1), (13, text)], ..Default::default() }.build();
+    assert_eq!(see_all(&b)[1..], ["f1 radio r \"a\" [a]", "f2 text t \"old\""]);
+    let (_, out) = run(&b, "set r off; set t new").unwrap();
+    let tail = appended(&b, &out);
+    // Every copy of an edited key is gone but the new one; untouched repeats stay.
+    assert!(tail.contains("/V/Off/FT/Btn>>") || tail.contains("/V/Off /FT/Btn>>"), "{tail}");
+    assert_eq!(tail.matches("/AS").count(), 1, "{tail}");
+    assert!(tail.contains("/V(new)/AP<</N 14 0 R>>>>"), "{tail}");
+    assert!(!tail.contains("(old)"), "{tail}");
+    assert_eq!(see_all(&out)[1..], ["f1 radio r \"\" [a]", "f2 text t \"new\""]);
+    // A key repeated with a different value is ambiguous: refused.
+    let clash = Doc { top: "11 0 R", objs: vec![(11, "<</FT/Btn/Ff 49152/T(r)/Kids[12 0 R]/V/a/V/b>>"), (12, k1)], ..Default::default() }.build();
+    let e = format!("{:#}", see(&clash, "c.pdf", &SeeOpts::default()).unwrap_err());
+    assert!(e.contains("repeats the key /V with different values"), "{e}");
+}
+
+#[test]
+fn review_fixes_bounds_and_lenience() {
+    // A field named like a page ref is still the field.
+    let pg = "<</Type/Annot/Subtype/Widget/FT/Tx/T(pg1)/Rect[10 10 110 30]/V(x)>>";
+    let b = Doc { top: "10 0 R", objs: vec![(10, pg)], ..Default::default() }.build();
+    let z = see(&b, "t.pdf", &SeeOpts { focus: Some("pg1".into()), ..Default::default() }).unwrap();
+    assert!(z.starts_with("f1 text pg1 \"x\""), "{z}");
+    // A huge dictionary with one repeated key parses in linear time.
+    let keys: String = (0..200_000).map(|i| format!("/K{i} 1")).collect();
+    let big = format!("<<{keys}/K7 1>>");
+    let t0 = std::time::Instant::now();
+    let d = super::lex::parse_all(big.as_bytes()).unwrap();
+    assert_eq!(d.dict().unwrap().dups.len(), 1);
+    assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+    // A broken page in the tree is skipped; the others still read.
+    let doc = Doc {
+        page: "/Contents 20 0 R/Resources<</Font<</F1 5 0 R>>>>",
+        kids: "99 0 R",
+        objs: vec![(20, Box::leak(stream("", "BT /F1 9 Tf 9 9 Td (kept) Tj ET").into_boxed_str()))],
+        ..Default::default()
+    }
+    .build();
+    let got = see(&doc, "b.pdf", &SeeOpts::default()).unwrap();
+    assert!(got.contains("pg1\n  kept"), "{got}");
+    // Many pages sharing one stream that inflates hugely stop at the total budget.
+    let bomb = {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let mut e = ZlibEncoder::new(Vec::new(), Compression::best());
+        e.write_all(&vec![b' '; 30 << 20]).unwrap();
+        e.finish().unwrap()
+    };
+    let mut objs: Vec<(u32, &str)> = Vec::new();
+    let kids: String = (0..40).map(|i| format!("{} 0 R ", 100 + i)).collect();
+    for i in 0..40u32 {
+        objs.push((100 + i, "<</Type/Page/Parent 2 0 R/Contents 20 0 R>>"));
+    }
+    let mut doc = Doc { page: "/Contents 20 0 R", kids: Box::leak(kids.into_boxed_str()), objs, ..Default::default() }.build();
+    // Object 20: the bomb, appended with a classic section of its own.
+    let sx = doc.windows(9).rposition(|w| w == b"startxref").unwrap();
+    let prev: usize = String::from_utf8_lossy(&doc[sx + 9..]).trim().trim_end_matches("%%EOF").trim().parse().unwrap();
+    let at = doc.len();
+    doc.extend(format!("20 0 obj\n<</Filter/FlateDecode/Length {}>>\nstream\n", bomb.len()).bytes());
+    doc.extend(&bomb);
+    doc.extend(b"\nendstream\nendobj\n");
+    let x = doc.len();
+    doc.extend(format!("xref\n20 1\n{at:010} 00000 n \ntrailer\n<</Size 140/Root 1 0 R/Prev {prev}>>\nstartxref\n{x}\n%%EOF\n").bytes());
+    let t0 = std::time::Instant::now();
+    let got = see(&doc, "bomb.pdf", &SeeOpts { full: true, ..Default::default() }).unwrap();
+    assert!(got.contains("in total"), "{}", &got[..got.len().min(600)]);
+    assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
 }

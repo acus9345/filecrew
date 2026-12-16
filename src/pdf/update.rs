@@ -61,6 +61,15 @@ impl Updates {
             None => Splice { start: dict.close, end: dict.close, text: format!(" /{key} {value}") },
         };
         self.splice(num, s);
+        self.drop_dups(num, dict, key);
+    }
+
+    /// Delete the repeated copies of `key` in `dict` (see [`Dict::dups`]),
+    /// for an edit that changes the first one.
+    pub fn drop_dups(&mut self, num: u32, dict: &Dict, key: &str) {
+        for d in dict.dups.iter().filter(|d| d.key == key.as_bytes()) {
+            self.splice(num, Splice { start: d.key_start, end: d.val.end, text: String::new() });
+        }
     }
 
     /// Delete `key` and its value from `dict`. Returns false if it had none.
@@ -68,6 +77,7 @@ impl Updates {
         match dict.entry(key) {
             Some(e) => {
                 self.splice(num, Splice { start: e.key_start, end: e.val.end, text: String::new() });
+                self.drop_dups(num, dict, key);
                 true
             }
             None => false,

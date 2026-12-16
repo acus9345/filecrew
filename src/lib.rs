@@ -76,7 +76,7 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("odt", "OpenDocument text: paragraphs, tables, images (read), text edits"),
     ("ods", "OpenDocument spreadsheets: sheets, cells, formulas, cell edits"),
     ("odp", "OpenDocument presentations: slides, shapes, tables, speaker notes, text edits"),
-    ("pdf", "PDF forms: fields (read), fill text, check boxes, radios and choices"),
+    ("pdf", "PDF: page text (read only); forms: fill text, check boxes, radios and choices"),
 ];
 
 /// `.docx, .xlsx`

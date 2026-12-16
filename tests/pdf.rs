@@ -21,7 +21,7 @@ const FORM: &str = "tests/fixtures/form.pdf";
 const LOCKED: &str = "tests/fixtures/form-locked.pdf";
 const PLAIN: &str = "tests/fixtures/plain.pdf";
 
-const TREE: [&str; 7] = [
+const TREE: [&str; 18] = [
     "form.pdf pdf 1 page, 6 form fields",
     "f1 text name \"Ada\"",
     "f2 text notes \"\" multiline",
@@ -29,6 +29,17 @@ const TREE: [&str; 7] = [
     "f4 choice country \"Norway\" [Norway|Sweden|Denmark]",
     "f5 radio plan \"basic\" [basic|pro]",
     "f6 text id \"A-1\" readonly",
+    "pg1",
+    "  Name:",
+    "  Notes:",
+    "  Terms:",
+    "  Country:",
+    "  Plan:",
+    "  Plan:",
+    "  Id:",
+    "  I agree",
+    "  basic",
+    "  pro",
 ];
 
 fn save() -> DoOpts {
@@ -388,7 +399,7 @@ fn several_ops_in_one_batch() {
         ["~ f1 \"Grace\"", "~ f3 on", "~ f4 \"Sweden\"", "~ f5 \"pro\"", "~ f2 \"hi\"", "saved form.pdf"]
     );
     assert_eq!(
-        e.see_after,
+        e.see_after[..7],
         [
             "form.pdf pdf 1 page, 6 form fields",
             "f1 text name \"Grace\"",
@@ -443,11 +454,13 @@ fn a_pdf_without_a_form_has_no_fields_to_fill() {
     // is read through the stream (the page tree is in an object stream), and
     // has no AcroForm.
     let tree = filecrew::see(Path::new(PLAIN), &SeeOpts::default()).unwrap();
-    assert!(tree.starts_with("plain.pdf pdf ") && tree.ends_with(", 0 form fields"), "{tree}");
+    let head = tree.lines().next().unwrap();
+    assert!(head.starts_with("plain.pdf pdf ") && head.ends_with(", 0 form fields"), "{tree}");
     assert!(!tree.contains("unknown page count"), "{tree}");
     let bytes = std::fs::read(PLAIN).unwrap();
     assert!(bytes.windows(8).any(|w| w == b"/XRefStm") && bytes.windows(7).any(|w| w == b"/ObjStm"), "plain.pdf is no longer a Word hybrid");
-    assert_eq!(tree.lines().count(), 1);
+    // Its page text reads, through the object streams.
+    assert!(tree.contains("\npg1\n") && tree.contains("\n  Annual report\n"), "{tree}");
     assert_unchanged_on_error(PLAIN, "set f1 x", "no form fields");
     assert_unchanged_on_error(PLAIN, "replace p1 x", "page text editing is not supported");
     assert!(filecrew::see(Path::new(PLAIN), &SeeOpts { focus: Some("f1".into()), ..Default::default() }).is_err());
@@ -741,7 +754,7 @@ fn a_cross_reference_stream_file_is_updated_with_a_stream() {
         let x = last_startxref(&after);
         assert!(x >= before.len() && str_of(&after[x..x + 30]).contains(" 0 obj\n<</Type/XRef"), "startxref");
         assert_eq!(
-            common::see_full(&path),
+            common::see_full(&path)[..7],
             [
                 TREE[0],
                 "f1 text name \"Grace\"",
@@ -1096,4 +1109,17 @@ fn balanced(b: &[u8], i: usize) -> usize {
         }
         j += 1;
     }
+}
+
+/// Edge saves a filled form with an update whose radio parent repeats
+/// `/FT/Btn`. Such a file reads, and edits on top of Edge's update.
+#[test]
+fn a_form_saved_by_edge_reads_and_edits() {
+    const EDGE: &str = "tests/fixtures/form-edge.pdf";
+    let bytes = std::fs::read(EDGE).unwrap();
+    assert!(bytes.windows(13).any(|w| w == b"/DV/basic/FT/"), "form-edge.pdf no longer has Edge's repeated key");
+    let e = edit(EDGE, "set plan pro; set name 'After Edge'; set agree off");
+    e.assert_appended();
+    assert_eq!(e.see_before[1..6], ["f1 text name \"Edge Ada\"", "f2 text notes \"\" multiline", "f3 check agree on", "f4 choice country \"Sweden\" [Norway|Sweden|Denmark]", "f5 radio plan \"basic\" [basic|pro]"]);
+    assert_eq!(e.see_after[1..6], ["f1 text name \"After Edge\"", "f2 text notes \"\" multiline", "f3 check agree off", "f4 choice country \"Sweden\" [Norway|Sweden|Denmark]", "f5 radio plan \"pro\" [basic|pro]"]);
 }

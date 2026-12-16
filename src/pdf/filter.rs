@@ -37,6 +37,239 @@ pub fn decode(raw: &[u8], dict: &Dict, limit: usize) -> Result<Vec<u8>> {
     }
 }
 
+/// Most filters in one content stream's chain.
+const MAX_CHAIN: usize = 4;
+
+/// The data of a page content stream (or a font's ToUnicode map), for reading
+/// text only. Unlike [`decode`] it takes a chain of filters and the common
+/// ones besides FlateDecode (LZW, ASCIIHex, ASCII85, RunLength), and it keeps
+/// what a damaged deflate stream yields before the damage. Image filters
+/// (DCT, JPX, JBIG2, CCITT) are refused: they never hold text.
+pub fn decode_content(raw: &[u8], dict: &Dict, limit: usize) -> Result<Vec<u8>> {
+    let filters = filter_names(dict.get("Filter"))?;
+    if filters.len() > MAX_CHAIN {
+        bail!("a stream has {} filters; filecrew reads at most {MAX_CHAIN}", filters.len());
+    }
+    if filters.is_empty() && raw.len() > limit {
+        bail!("{}", too_big(limit));
+    }
+    let mut data = raw.to_vec();
+    for f in &filters {
+        data = match f.as_slice() {
+            b"FlateDecode" | b"Fl" => inflate_lenient(&data, limit)?,
+            b"LZWDecode" | b"LZW" => lzw(&data, limit, early_change(dict))?,
+            b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data),
+            b"ASCII85Decode" | b"A85" => ascii85(&data)?,
+            b"RunLengthDecode" | b"RL" => run_length(&data, limit)?,
+            other => bail!("stream filter /{} isn't supported for text", String::from_utf8_lossy(other)),
+        };
+        if data.len() > limit {
+            bail!("{}", too_big(limit));
+        }
+    }
+    // A predictor on a content stream is rare; it is only undone where the
+    // reader already understands it: one FlateDecode or LZWDecode filter.
+    if let [f] = filters.as_slice()
+        && matches!(f.as_slice(), b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW")
+    {
+        data = Parms::of(dict)?.undo(data)?;
+    }
+    Ok(data)
+}
+
+/// `/EarlyChange` of an LZW stream (default 1).
+fn early_change(dict: &Dict) -> bool {
+    let parms = dict.get("DecodeParms").or_else(|| dict.get("DP"));
+    let d = match parms.map(|o| &o.val) {
+        Some(Val::Dict(d)) => Some(d),
+        Some(Val::Array(a)) => a.iter().find_map(|o| o.dict()),
+        _ => None,
+    };
+    d.and_then(|d| d.get("EarlyChange")).and_then(Obj::int) != Some(0)
+}
+
+/// Inflate, keeping whatever comes out before a damaged or truncated end.
+fn inflate_lenient(raw: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut dec = flate2::read::ZlibDecoder::new(raw).take(limit as u64 + 1);
+    let mut buf = [0u8; 16 << 10];
+    loop {
+        match dec.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                if out.is_empty() {
+                    bail!("damaged PDF: a compressed stream does not inflate ({e})");
+                }
+                break;
+            }
+        }
+    }
+    if out.len() > limit {
+        bail!("{}", too_big(limit));
+    }
+    Ok(out)
+}
+
+fn lzw(raw: &[u8], limit: usize, early: bool) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    // Each entry is (prefix code, last byte, length); 0..=255 are the bytes.
+    let mut table: Vec<(u16, u8, u32)> = (0..=255u8).map(|b| (u16::MAX, b, 1)).collect();
+    table.push((0, 0, 0)); // 256 clear
+    table.push((0, 0, 0)); // 257 end
+    let mut width = 9u32;
+    let (mut acc, mut nbits) = (0u32, 0u32);
+    let mut prev: Option<u16> = None;
+    let mut entry = Vec::new();
+    let emit = |code: u16, table: &[(u16, u8, u32)], entry: &mut Vec<u8>| {
+        entry.clear();
+        let mut c = code;
+        loop {
+            let (p, b, _) = table[usize::from(c)];
+            entry.push(b);
+            if p == u16::MAX {
+                break;
+            }
+            c = p;
+        }
+        entry.reverse();
+    };
+    for &byte in raw {
+        acc = (acc << 8) | u32::from(byte);
+        nbits += 8;
+        while nbits >= width {
+            nbits -= width;
+            let code = ((acc >> nbits) & ((1 << width) - 1)) as u16;
+            acc &= (1 << nbits) - 1;
+            match code {
+                256 => {
+                    table.truncate(258);
+                    width = 9;
+                    prev = None;
+                    continue;
+                }
+                257 => return Ok(out),
+                _ => {}
+            }
+            let first;
+            if usize::from(code) < table.len() && table[usize::from(code)].2 > 0 {
+                emit(code, &table, &mut entry);
+                first = entry[0];
+            } else if usize::from(code) == table.len() {
+                let Some(p) = prev else { bail!("damaged PDF: an LZW stream is corrupt") };
+                emit(p, &table, &mut entry);
+                first = entry[0];
+                entry.push(first);
+            } else {
+                bail!("damaged PDF: an LZW stream is corrupt");
+            }
+            out.extend_from_slice(&entry);
+            if out.len() > limit {
+                bail!("{}", too_big(limit));
+            }
+            if let Some(p) = prev
+                && table.len() < 4096
+            {
+                let len = table[usize::from(p)].2 + 1;
+                table.push((p, first, len));
+            }
+            prev = Some(code);
+            let next = table.len() + usize::from(early);
+            width = match next {
+                n if n >= 2048 => 12,
+                n if n >= 1024 => 11,
+                n if n >= 512 => 10,
+                _ => 9,
+            };
+        }
+    }
+    Ok(out)
+}
+
+fn ascii_hex(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut half: Option<u8> = None;
+    for &b in raw {
+        if b == b'>' {
+            break;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => continue,
+        };
+        match half.take() {
+            Some(h) => out.push(h << 4 | v),
+            None => half = Some(v),
+        }
+    }
+    if let Some(h) = half {
+        out.push(h << 4);
+    }
+    out
+}
+
+fn ascii85(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() * 4 / 5);
+    let mut group = [0u8; 5];
+    let mut n = 0;
+    let body = raw.strip_prefix(b"<~").unwrap_or(raw);
+    for &b in body {
+        match b {
+            b'~' => break,
+            b'z' if n == 0 => out.extend_from_slice(&[0; 4]),
+            b'!'..=b'u' => {
+                group[n] = b - b'!';
+                n += 1;
+                if n == 5 {
+                    let v = group.iter().fold(0u64, |a, &d| a * 85 + u64::from(d));
+                    let v = u32::try_from(v).map_err(|_| anyhow!("damaged PDF: an ASCII85 stream is corrupt"))?;
+                    out.extend_from_slice(&v.to_be_bytes());
+                    n = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    if n > 1 {
+        for d in group.iter_mut().skip(n) {
+            *d = 84;
+        }
+        let v = group.iter().fold(0u64, |a, &d| a * 85 + u64::from(d));
+        let v = u32::try_from(v).map_err(|_| anyhow!("damaged PDF: an ASCII85 stream is corrupt"))?;
+        out.extend_from_slice(&v.to_be_bytes()[..n - 1]);
+    }
+    Ok(out)
+}
+
+fn run_length(raw: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let len = raw[i];
+        i += 1;
+        match len {
+            128 => break,
+            0..=127 => {
+                let end = (i + usize::from(len) + 1).min(raw.len());
+                out.extend_from_slice(&raw[i..end]);
+                i = end;
+            }
+            _ => {
+                let Some(&b) = raw.get(i) else { break };
+                out.extend(std::iter::repeat_n(b, 257 - usize::from(len)));
+                i += 1;
+            }
+        }
+        if out.len() > limit {
+            bail!("{}", too_big(limit));
+        }
+    }
+    Ok(out)
+}
+
 fn too_big(limit: usize) -> String {
     format!(
         "a compressed stream in this PDF expands to more than {} MiB (or the PDF's streams do in total); filecrew won't unpack it",
@@ -295,5 +528,32 @@ mod tests {
         assert!(z.len() < 100_000, "{}", z.len());
         let e = decode(&z, &dict("<</Filter/FlateDecode>>"), 1 << 20).unwrap_err().to_string();
         assert!(e.contains("expands to more than"), "{e}");
+    }
+
+    #[test]
+    fn content_filters_decode() {
+        let d = |f: &str| match parse_all(format!("<< /Filter {f} >>").as_bytes()).unwrap().val {
+            Val::Dict(d) => d,
+            _ => unreachable!(),
+        };
+        assert_eq!(decode_content(b"48656c6c6f>", &d("/ASCIIHexDecode"), 100).unwrap(), b"Hello");
+        assert_eq!(decode_content(b"87cURD]i,\"Ebo80~>", &d("/A85"), 100).unwrap(), b"Hello World!");
+        assert_eq!(decode_content(&[2, b'a', b'b', b'c', 254, b'x', 128], &d("/RunLengthDecode"), 100).unwrap(), b"abcxxx");
+        // The LZW example from the PDF reference: 45 45 45 45 45 65 45 45 45 66.
+        let lzw_in = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
+        assert_eq!(decode_content(&lzw_in, &d("/LZWDecode"), 100).unwrap(), b"-----A---B");
+        // A chain: ASCIIHex of a zlib stream.
+        let z = zip(b"BT (Hi) Tj ET");
+        let hex: String = z.iter().map(|b| format!("{b:02x}")).collect::<String>() + ">";
+        assert_eq!(decode_content(hex.as_bytes(), &d("[/AHx /Fl]"), 100).unwrap(), b"BT (Hi) Tj ET");
+        // A truncated deflate stream keeps what it decoded.
+        let long = b"BT (Hello there) Tj ET ".repeat(200);
+        let z = zip(&long);
+        let cut = decode_content(&z[..z.len() - 8], &d("/FlateDecode"), 1 << 20).unwrap();
+        assert!(!cut.is_empty() && long.starts_with(&cut));
+        assert!(decode_content(b"x", &d("/DCTDecode"), 100).is_err());
+        assert!(decode_content(&zip(&[0; 1000]), &d("/Fl"), 100).is_err());
+        assert!(decode_content(&[b' '; 101], &d("null"), 100).is_err());
+        assert_eq!(decode_content(b"BT ET", &d("null"), 100).unwrap(), b"BT ET");
     }
 }

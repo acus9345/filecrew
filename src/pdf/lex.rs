@@ -7,7 +7,7 @@
 //! range-checked. Nothing here panics or allocates by a size the file claims.
 
 use anyhow::{Result, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Deepest nesting of `[` and `<<` accepted.
 const MAX_DEPTH: usize = 48;
@@ -41,6 +41,10 @@ pub struct Dict {
     pub entries: Vec<Entry>,
     /// Offset of the closing `>>`: a new key goes in right before it.
     pub close: usize,
+    /// Later copies of a key that repeats with the same value (Edge writes
+    /// `/FT/Btn ... /FT/Btn`). They are left out of `entries`; an edit to
+    /// that key deletes them, so no stale copy is left behind.
+    pub dups: Vec<Entry>,
 }
 
 #[derive(Debug, Clone)]
@@ -389,12 +393,30 @@ impl<'a> Lexer<'a> {
             }
         }
         let mut seen = HashSet::new();
-        for e in &entries {
-            if !seen.insert(e.key.as_slice()) {
-                bail!("dictionary at byte {start} repeats the key /{}", String::from_utf8_lossy(&e.key));
+        let mut dups = Vec::new();
+        if entries.iter().any(|e| !seen.insert(e.key.as_slice())) {
+            let mut kept: Vec<Entry> = Vec::with_capacity(entries.len());
+            let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
+            for e in entries {
+                match at.get(&e.key).map(|&i| &kept[i]) {
+                    None => {
+                        at.insert(e.key.clone(), kept.len());
+                        kept.push(e);
+                    }
+                    Some(k) => {
+                        let (mut a, mut b) = (Vec::new(), Vec::new());
+                        serialize(&k.val, &mut a);
+                        serialize(&e.val, &mut b);
+                        if a != b {
+                            bail!("dictionary at byte {start} repeats the key /{} with different values", String::from_utf8_lossy(&e.key));
+                        }
+                        dups.push(e);
+                    }
+                }
             }
+            entries = kept;
         }
-        Ok(Val::Dict(Dict { entries, close }))
+        Ok(Val::Dict(Dict { entries, close, dups }))
     }
 
     fn number(&mut self) -> Result<Val> {
@@ -574,7 +596,12 @@ mod tests {
     #[test]
     fn hostile_input_is_an_error() {
         assert!(parse_all(b"<</A").is_err());
-        assert!(parse_all(b"<</A 1/A 2>>").is_err(), "duplicate keys");
+        assert!(parse_all(b"<</A 1/A 2>>").is_err(), "a key repeated with another value");
+        // Repeated with the same value (as Edge writes it): one entry, one dup.
+        let d = parse_all(b"<</FT/Btn/T(x)/FT /Btn>>").unwrap();
+        let d = d.dict().unwrap();
+        assert_eq!((d.entries.len(), d.dups.len()), (2, 1));
+        assert_eq!(d.get("FT").and_then(Obj::name), Some(&b"Btn"[..]));
         assert!(parse_all(b"<<1 2>>").is_err());
         assert!(parse_all(b"[1 2").is_err());
         assert!(parse_all(b"1.2.3").is_err());

@@ -13,7 +13,8 @@
 //! Refs are `f1`, `f2`... for the form's fields in tree order; a field's full
 //! name (`name`, `addr.city`) works too. Ops: `set <field> <value>` (text, a
 //! choice option, a radio state, `on`/`off` for a check box) and
-//! `clear <field>`. Page text is not editable.
+//! `clear <field>`. Page text is read (`pg1`, `pg2.l30:pg5`, see [`pages`])
+//! but not editable.
 //!
 //! The update changes only what a field edit needs: the field's `/V`, its
 //! widgets' `/AS` (check boxes and radios) or `/AP` (text and choice fields,
@@ -30,10 +31,13 @@
 //! and object sizes are bounded, and no input can panic it.
 
 mod ap;
+mod content;
 mod file;
 mod filter;
+mod fonts;
 mod form;
 mod lex;
+mod pages;
 mod text;
 mod update;
 
@@ -51,27 +55,63 @@ use update::Updates;
 pub fn see(bytes: &[u8], name: &str, opts: &SeeOpts) -> Result<String> {
     let file = File::open(bytes)?;
     let form = Form::load(&file)?;
+    // The page tree is walked only when pages are printed. A broken one
+    // still leaves the form fields readable.
+    let walk = || match pages::pages(&file) {
+        Ok(p) => (p, None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
     let n = form.fields.len();
     let limit = if opts.full { usize::MAX } else { opts.budget };
     let mut out = Lines::new(limit);
-    let mut range = 0..n;
-    if let Some(f) = &opts.focus {
-        match form.range(f)? {
-            Some(rg) => range = rg,
-            None => {
-                let i = form.resolve_ref(f)?;
-                out.force(&form.line(i)?);
-                out.force(&form.detail(i)?);
-                return Ok(out.finish(name));
-            }
-        }
-    } else {
-        let pages = match form.pages() {
+    let mut fonts = pages::FontCache::default();
+    let Some(f) = &opts.focus else {
+        let (pages, tree_err) = walk();
+        let count = if tree_err.is_none() { Some(pages.len()) } else { form.pages() };
+        let pages_text = match count {
             Some(p) => plural(p, "page"),
             None => "unknown page count".to_string(),
         };
-        out.force(&format!("{name} pdf {pages}, {}", plural(n, "form field")));
+        out.force(&format!("{name} pdf {pages_text}, {}", plural(n, "form field")));
+        if let Some(e) = &tree_err {
+            out.force(&format!("· page text not read: {e}"));
+        }
+        push_fields(&mut out, &form, 0..n)?;
+        if !pages.is_empty() {
+            emit_pages(&mut out, &file, &pages, &mut fonts, 1, 1, pages.len(), opts.full);
+        }
+        return Ok(out.finish(name));
+    };
+    // A field whose name looks like a page ref (`pg1`) is still the field.
+    if let Some((first, line, last)) = page_ref(f).filter(|_| form.resolve_ref(f).is_err()) {
+        let (pages, tree_err) = walk();
+        let total = pages.len();
+        if first == 0 || last < first || last > total {
+            match &tree_err {
+                Some(e) => bail!("can't read the pages: {e}"),
+                None => bail!("no page {}; this PDF has {}", f.trim(), plural(total, "page")),
+            }
+        }
+        if line > 1 {
+            out.force(&format!("pg{first} from line {line}"));
+        }
+        emit_pages(&mut out, &file, &pages, &mut fonts, first, line, last, opts.full);
+        return Ok(out.finish(name));
     }
+    match form.range(f)? {
+        Some(rg) => push_fields(&mut out, &form, rg)?,
+        None => {
+            let i = form.resolve_ref(f)?;
+            out.force(&form.line(i)?);
+            out.force(&form.detail(i)?);
+        }
+    }
+    Ok(out.finish(name))
+}
+
+/// One line per field in `range`.
+fn push_fields(out: &mut Lines, form: &Form, range: std::ops::Range<usize>) -> Result<()> {
+    let n = form.fields.len();
     for i in range {
         if out.full() {
             out.push("", None);
@@ -81,7 +121,87 @@ pub fn see(bytes: &[u8], name: &str, opts: &SeeOpts) -> Result<String> {
         let hint = format!("f{}:f{n}", i + 1);
         out.push(&form.line(i)?, Some(&hint));
     }
-    Ok(out.finish(name))
+    Ok(())
+}
+
+/// `pg3`, `pg3:pg7` or `pg3.l40:pg7` as (first page, first line, last page), 1-based.
+fn page_ref(r: &str) -> Option<(usize, usize, usize)> {
+    let r = r.trim().to_ascii_lowercase();
+    let (a, b) = match r.split_once(':') {
+        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+        None => (r, None),
+    };
+    let (page, line) = match a.split_once(".l") {
+        Some((p, l)) => (p.to_string(), l.parse::<usize>().ok().filter(|&l| l > 0)?),
+        None => (a, 1),
+    };
+    let first = page.strip_prefix("pg")?.parse::<usize>().ok()?;
+    let last = match b {
+        Some(b) => b.strip_prefix("pg")?.parse::<usize>().ok()?,
+        None => first,
+    };
+    Some((first, line, last))
+}
+
+/// Longest text line printed within a budget; `--full` prints it whole.
+const MAX_LINE: usize = 1000;
+
+/// Pages `first..=last` (1-based): a `pgN` line each, then its text lines
+/// indented, starting at line `line` of the first page (whose header the
+/// caller has printed when `line > 1`). Once the budget is spent, the
+/// remaining pages are counted without being read.
+#[allow(clippy::too_many_arguments)]
+fn emit_pages(
+    out: &mut Lines,
+    file: &File,
+    pages: &[pages::Page],
+    fonts: &mut pages::FontCache,
+    first: usize,
+    line: usize,
+    last: usize,
+    full: bool,
+) {
+    let n = pages.len();
+    let upto = |i: usize| if i == n { String::new() } else { format!(":pg{n}") };
+    for i in first..=last {
+        if out.full() {
+            out.skip(|| format!("pg{i}{}", upto(i)));
+            continue;
+        }
+        let start = if i == first { line } else { 1 };
+        let text = pages::text(file, &pages[i - 1], fonts);
+        if start > 1
+            && let Err(e) = &text
+        {
+            out.push(&format!("pg{i} text not read: {e:#}"), Some(&format!("pg{i}{}", upto(i))));
+        }
+        if start == 1 {
+            let head = match &text {
+                Err(e) => format!("pg{i} text not read: {e:#}"),
+                Ok(t) if t.lines.is_empty() && t.unmapped == 0 => format!("pg{i} no text"),
+                Ok(t) if t.unmapped > 0 => {
+                    format!("pg{i} ({} without a Unicode map left out)", plural(t.unmapped, "character"))
+                }
+                Ok(_) => format!("pg{i}"),
+            };
+            if !out.push(&head, Some(&format!("pg{i}{}", upto(i)))) {
+                continue;
+            }
+        }
+        let Ok(t) = text else { continue };
+        for (j, l) in t.lines.iter().enumerate().skip(start - 1) {
+            if out.full() {
+                out.skip(|| format!("pg{i}.l{}{}", j + 1, upto(i)));
+                continue;
+            }
+            let shown = if !full && l.chars().count() > MAX_LINE {
+                format!("  {}…", l.chars().take(MAX_LINE).collect::<String>())
+            } else {
+                format!("  {l}")
+            };
+            out.push(&shown, Some(&format!("pg{i}.l{}{}", j + 1, upto(i))));
+        }
+    }
 }
 
 pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> {

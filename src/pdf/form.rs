@@ -42,7 +42,7 @@ const ZOOM_OPTS: usize = 100;
 const MAX_OPTIONS: usize = 10_000;
 const MAX_STATES: usize = 1_000;
 
-static EMPTY: Dict = Dict { entries: Vec::new(), close: 0 };
+static EMPTY: Dict = Dict { entries: Vec::new(), close: 0, dups: Vec::new() };
 
 /// An indirect dictionary: a field or a widget.
 #[derive(Clone)]
@@ -745,6 +745,7 @@ impl<'f, 'a> Form<'f, 'a> {
                         None => bail!("f{} '{}' has a selection index (/I); a free-text value can't keep it in step", i + 1, f.name),
                     };
                     upd.splice(node.num, Splice { start: ix.start, end: ix.end, text });
+                    upd.drop_dups(node.num, node.dict(), "I");
                 } else if f.get("I").is_some() {
                     bail!("f{} '{}' inherits its selection index (/I); filecrew can't update it", i + 1, f.name);
                 }
@@ -774,9 +775,13 @@ impl<'f, 'a> Form<'f, 'a> {
                     let wd = w.dict();
                     let new_n = format!("{n} 0 R");
                     // Only /N is replaced when the widget has a direct /AP with one; other keys (/D, /R) stay.
-                    let n_entry = wd.get("AP").and_then(Obj::dict).and_then(|d| d.entry("N"));
-                    match n_entry {
-                        Some(e) => upd.splice(w.num, Splice { start: e.val.start, end: e.val.end, text: new_n }),
+                    let ap = wd.get("AP").and_then(Obj::dict);
+                    match ap.and_then(|d| d.entry("N")) {
+                        Some(e) => {
+                            upd.splice(w.num, Splice { start: e.val.start, end: e.val.end, text: new_n });
+                            upd.drop_dups(w.num, ap.unwrap_or(&EMPTY), "N");
+                            upd.drop_dups(w.num, wd, "AP");
+                        }
                         None => upd.set_key(w.num, wd, "AP", &format!("<</N {new_n}>>")),
                     }
                 }

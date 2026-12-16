@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-16
+
+- PDF page text in `see`: each page prints as `pg1` with its lines, after the form fields. Zoom with `pg2`, `pg2:pg5` or `pg2.l30:pg5`. Reads ToUnicode maps, standard encodings, `/Differences` glyph names and UCS-2 CMaps; follows form XObjects; joins rotated text into lines. Read only.
+- Content streams may use LZW, ASCIIHex, ASCII85 and RunLength filters, and chains of them.
+- PDF forms saved by Microsoft Edge can be read and filled. Edge writes some keys twice in one dictionary (`/FT/Btn ... /FT/Btn`); a key repeated with the same value is now accepted, and the extra copy is removed when that key is edited. A key repeated with different values is still refused.
+- Hostile-input limits for page text: at most 256 MiB of content streams and font maps are decoded per file, and an unreadable page is skipped instead of hiding every page's text.
+- A `filecrew` agent skill ([skills/filecrew/SKILL.md](skills/filecrew/SKILL.md)).
+
 ## 0.2.0 — 2026-12-07
 
 ### Added

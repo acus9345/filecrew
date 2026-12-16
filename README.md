@@ -1,8 +1,8 @@
 # filecrew
 
-Lets AI agents edit Word, Excel, PowerPoint, OpenDocument and PDF form files by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
+Lets AI agents read Word, Excel, PowerPoint, OpenDocument and PDF files and edit them (PDF: form fields) by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
 
-**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` and PDF forms (`.pdf`).** Nothing else yet. PDF page text and iWork (`.pages`, `.numbers`, `.key`) are planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
+**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` and `.pdf` (page text read only; form fields editable).** Nothing else yet. iWork (`.pages`, `.numbers`, `.key`) is planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
 
 ```text
 $ filecrew see report.docx
@@ -60,8 +60,9 @@ As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `
 | `sl2.sh3.p2`, `sl3.sh2.r2.c3`, `sl3.sh2.r2.c3.p1` | paragraph, table cell, paragraph in a cell (pptx, odp) |
 | `sl2.notes`, `sl2.notes.p1` | speaker notes (pptx, odp) |
 | `f1`, or the field's name | form field (pdf). `see FILE f1` shows its type, value, options and max length |
+| `pg2`, `pg2:pg5`, `pg2.l30:pg5` | page text (pdf, read only): a page, a range of pages, or from line 30 of page 2 on |
 
-Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`). Shapes print by placeholder type (`title`, `body`), `box` for a text box, `pic "alt text"`, `table 4x3` and `group 2`. PDF fields print one line each: `f4 choice country "Norway" [Norway|Sweden|Denmark]`.
+Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`). Shapes print by placeholder type (`title`, `body`), `box` for a text box, `pic "alt text"`, `table 4x3` and `group 2`. PDF fields print one line each: `f4 choice country "Norway" [Norway|Sweden|Denmark]`, then each page's text as `pg1` and its lines indented (see below).
 
 ## Editing
 
@@ -137,6 +138,8 @@ A value matches an option's display text or export value (for a radio button, it
 
 The value and the on/off state change, and the field's appearance is rebuilt from the field's own font when the text can be drawn with it. Otherwise the stored appearance is dropped and the file asks the viewer to redraw the fields. Page text is not editable: `replace`, `sub`, `insert`, `delete` and `style` on a PDF are refused.
 
+**PDF page text** is read, not edited. `see` prints the fields, then each page as `pg1` with its lines indented, in the order the page draws them; when the budget runs out the hint names the next line to read (`see FILE pg3.l12:pg9`). Lines are rebuilt from where each glyph lands, so rotated text joins up too. Text comes from each font's ToUnicode map, its encoding and glyph names, or a UCS-2 CMap; a glyph with none of these is left out and counted (`pg2 (14 characters without a Unicode map left out)`). A page with no text, such as a scan without an OCR layer, prints `pg3 no text`. Content streams may use FlateDecode, LZW, ASCIIHex, ASCII85 and RunLength filters; a page whose content can't be decoded prints `pg4 text not read: ...` and the rest still read.
+
 ## Performance
 
 On a 100,000-row xlsx, `see` takes about 0.95 s and 500 `set`s about 0.83 s. On ods, `see` takes about 1.06 s and 500 `set`s about 1.14 s. The docx, odt, pptx and PDF cases each take under 120 ms, and time grows linearly with file size. The numbers are from one machine; how they are measured, and how to run the timing tests, is in [docs/perf.md](docs/perf.md).
@@ -151,7 +154,7 @@ filecrew refuses most of these with a message rather than risk the file:
 - ods: merged cells other than their top-left cell, matrix formulas, and whole-column or whole-row references.
 - odp: the same as pptx (slides can't be added, deleted, reordered or duplicated; masters and layouts, pictures, charts, objects and groups themselves are read only; a text shape that an animation targets isn't deleted; a paragraph holding a field isn't replaced; `style`), plus covered and repeated table cells, and `.fodp` (flat) and `.otp` (template) files.
 - pptx: adding, deleting, reordering or duplicating slides; masters and layouts; pictures, charts, SmartArt, embedded objects and groups themselves (read only; a group's shapes are editable); deleting an animated shape; replacing a paragraph that holds a slide-number field (use `sub` around the field); `style`.
-- pdf: page text (all text ops); encrypted files; streams with a filter other than FlateDecode in the cross-reference or object streams (xref streams and object streams are otherwise read and updated); signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
+- pdf: editing page text (all text ops); reading text in fonts with neither a Unicode map nor a known encoding (often older CJK files); encrypted files; streams with a filter other than FlateDecode in the cross-reference or object streams (xref streams and object streams are otherwise read and updated); signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
 - Password-protected files, `.doc`/`.xls`/`.ppt`, `.docm`/`.xlsm`/`.pptm`, templates (`.dotx`, `.xltx`, `.potx`), slideshows (`.ppsx`).
 - Hardlinked files: a save writes a new file, so other hard links keep the old content.
 

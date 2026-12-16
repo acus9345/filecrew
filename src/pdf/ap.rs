@@ -193,6 +193,21 @@ impl FontInfo {
     }
 }
 
+/// The width (glyph space, per 1000) of byte `b` in a standard font named
+/// `base` (lower case), for reading page text; `None` for other fonts.
+pub fn builtin_width(base: &str, b: u8) -> Option<f64> {
+    let fam = if base.contains("courier") {
+        Family::Courier
+    } else if base.contains("helvetica") || base.contains("arial") {
+        if base.contains("bold") { Family::HelveticaBold } else { Family::Helvetica }
+    } else if base.contains("times") {
+        Family::Times
+    } else {
+        return None;
+    };
+    Some(fam.width(b))
+}
+
 /// True for the font families whose built-in encoding and metrics are known.
 fn standard_family(base: &str) -> bool {
     ["helvetica", "arial", "times", "courier"].iter().any(|f| base.contains(f))

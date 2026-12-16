@@ -34,6 +34,10 @@ const ENTRIES_PER_BYTE: usize = 32;
 const MAX_OBJSTM_OBJECTS: usize = 1 << 20;
 /// Most bytes every stream the file asks for may inflate to, together.
 const MAX_TOTAL_DECODED: usize = 96 << 20;
+/// Bytes all text streams (page content, form XObjects, ToUnicode maps)
+/// may decode to, in total, for one file: a few kilobytes can point many
+/// pages or fonts at one stream that inflates hugely.
+const MAX_TEXT_DECODED: usize = 256 << 20;
 /// Deepest chain of object streams that need each other to be read
 /// (a stream whose `/Length` is an object in another object stream).
 const MAX_NESTING: u32 = 4;
@@ -97,6 +101,8 @@ pub struct File<'a> {
     failed: RefCell<HashMap<u32, String>>,
     /// Bytes streams may still inflate to.
     budget: Cell<usize>,
+    /// What is left of [`MAX_TEXT_DECODED`].
+    text_budget: Cell<usize>,
     nesting: Cell<u32>,
 }
 
@@ -195,6 +201,7 @@ impl<'a> File<'a> {
             objstms: RefCell::new(HashMap::new()),
             failed: RefCell::new(HashMap::new()),
             budget,
+            text_budget: Cell::new(MAX_TEXT_DECODED),
             nesting: Cell::new(0),
         })
     }
@@ -319,6 +326,28 @@ impl<'a> File<'a> {
             items.push((n, at));
         }
         Ok(ObjStm { data: Rc::new(data), items, by_num: OnceCell::new() })
+    }
+
+    /// A stream object's data decoded for reading text (page content, a
+    /// form XObject, a ToUnicode map), at most `limit` bytes. A `/Length`
+    /// that is missing or runs past the file falls back to `endstream`.
+    pub fn content_data(&self, ind: &Indirect, limit: usize) -> Result<Vec<u8>> {
+        let Some(d) = ind.dict().filter(|_| ind.stream) else { bail!("damaged PDF: page content is not a stream") };
+        let raw = match self.length_of(d).ok().and_then(|len| raw_bytes(self.buf, ind.data_at, len).ok()) {
+            Some(raw) => raw,
+            None => {
+                let rest = self.buf.get(ind.data_at..).unwrap_or(&[]);
+                let end = rest.windows(9).position(|w| w == b"endstream").unwrap_or(rest.len());
+                &rest[..end]
+            }
+        };
+        let left = self.text_budget.get();
+        if left == 0 {
+            bail!("this PDF's text streams expand to more than {} MiB in total; filecrew won't unpack more", MAX_TEXT_DECODED >> 20);
+        }
+        let data = filter::decode_content(raw, d, limit.min(left))?;
+        self.text_budget.set(left.saturating_sub(data.len()));
+        Ok(data)
     }
 
     /// A stream dictionary's `/Length`, which may be an indirect integer.
