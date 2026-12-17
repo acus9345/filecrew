@@ -87,7 +87,7 @@ A `do` reply is kept within 4,000 characters, like `see`. Change lines (`~`, `+`
 | --- | --- |
 | `set s1.B3 42` | number. Also `=SUM(B1:B2)`, `'text'`, `TRUE`, and `41%` or `2025-11-30` in a cell formatted for them (see below) |
 | `clear s1.B3` | clear the value, keep the cell's style |
-
+ 
 New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds. Until it is opened, the formula results `see` shows are the ones cached before the edit, so in a workbook set to recalculate on open each is marked `?` (`=SUM(B2:C2)→2500?`) and a line under the header says `? = result from before the last edit; recalculated when opened`.
 
 In xlsx and ods, `set` with `41%` or a date like `2025-11-30` is refused unless the cell is already formatted as a percentage or a date. A new cell takes the format of its column or row. A time-only format doesn't count as a date format. A cell with no style of its own (and no row or column style) takes the style of the nearest cell above it in the same column, looking through the next 20 non-empty rows up, whose format is a date (for a date) or a percentage (for a percentage), like Excel's "extend list formats". The reply says `· s1.F4 took the date format of s1.F3`. Only the cell's style reference is set; the styles part is never changed. With no such cell above, the value is refused as before. Ways out: set the fraction or date serial (`0.41`, `45991`), quote the value to store it as text (`'41%'`), or format the cell first.
