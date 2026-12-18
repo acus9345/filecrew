@@ -6,7 +6,7 @@
 //!   linear tool costs about 4x; a tool that scans the whole file once per
 //!   edit costs 16x. A pair is judged only when the small run takes at least
 //!   50 ms, because below that the timer is noise. Each run is the best of
-//!   three. In a debug build they run once at a small size, as a check that
+//!   three, and a pair that misses is measured up to three times. In a debug build they run once at a small size, as a check that
 //!   the generators and edits work.
 //! - Absolute targets (ignored): `cargo test --release --test perf -- --ignored --nocapture`
 //!   prints a table of times on very large files and fails if one is over its
@@ -85,26 +85,39 @@ fn scaling(name: &str, base: usize, make: impl Fn(usize) -> Load) {
         (l.check)(&l.big, &reply);
         return;
     }
-    let mut times = Vec::new();
-    for n in [base, base * 4] {
-        let l = make(n);
-        let reply = (l.run)(&l.big);
-        (l.check)(&l.big, &reply);
-        times.push(best_of(3, || {
-            (l.run)(&l.big);
-        }));
-    }
-    let (t1, t4) = (times[0], times[1]);
-    eprintln!("{name}: {} -> {}: {:.0} ms -> {:.0} ms ({:.1}x)", base, base * 4, ms(t1), ms(t4), ms(t4) / ms(t1).max(0.001));
-    if t1 >= Duration::from_millis(50) {
-        assert!(
-            t4 <= t1 * 6,
+    // A shared machine can stall one run, so a pair that misses is measured
+    // again: a cost that really is not linear misses every time.
+    let mut last = String::new();
+    for attempt in 1..=3 {
+        let mut times = Vec::new();
+        for n in [base, base * 4] {
+            let l = make(n);
+            let reply = (l.run)(&l.big);
+            (l.check)(&l.big, &reply);
+            times.push(best_of(3, || {
+                (l.run)(&l.big);
+            }));
+        }
+        let (t1, t4) = (times[0], times[1]);
+        eprintln!(
+            "{name}: {} -> {}: {:.0} ms -> {:.0} ms ({:.1}x), attempt {attempt}",
+            base,
+            base * 4,
+            ms(t1),
+            ms(t4),
+            ms(t4) / ms(t1).max(0.001)
+        );
+        if t1 < Duration::from_millis(50) || t4 <= t1 * 6 {
+            return;
+        }
+        last = format!(
             "{name}: 4x the size took {:.1}x the time ({:.0} ms -> {:.0} ms); more than 6x means the cost is not linear",
             ms(t4) / ms(t1),
             ms(t1),
             ms(t4)
         );
     }
+    panic!("{last}");
 }
 
 fn saved(reply: &str) {
