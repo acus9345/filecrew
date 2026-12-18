@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{assert_unchanged_on_error, no_temp_files, set_readonly, tmp_copy};
+use common::{assert_unchanged_on_error, no_temp_files, see_full, set_readonly, tmp_copy};
 use filecrew::{DoOpts, SeeOpts};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -419,11 +419,12 @@ fn several_ops_in_one_batch() {
 #[test]
 fn refusals_change_nothing() {
     for (ops, msg) in [
-        ("replace p1 'x'", "PDF page text editing is not supported; only form fields"),
-        ("sub * a b", "PDF page text editing is not supported"),
-        ("insert p1 'x'", "page text editing"),
-        ("delete p1", "page text editing"),
-        ("style p1 Title", "page text editing"),
+        ("replace p1 'x'", "a PDF's page text changes only with sub pgN 'old' 'new'"),
+        ("sub * a b", "its ref is a page or a line of one"),
+        ("sub pg1 'no such text' b", "no match for \"no such text\" on pg1"),
+        ("insert p1 'x'", "page text changes only with sub"),
+        ("delete p1", "page text changes only with sub"),
+        ("style p1 Title", "page text changes only with sub"),
         ("set f6 'changed'", "read-only"),
         ("clear id", "read-only"),
         ("set f1 'a name that is longer than twenty chars'", "holds at most 20 characters"),
@@ -442,10 +443,10 @@ fn refusals_change_nothing() {
 }
 
 #[test]
-fn an_encrypted_pdf_is_refused() {
-    assert_unchanged_on_error(LOCKED, "set f1 x", "encrypted");
+fn a_pdf_that_needs_a_password_is_refused() {
+    assert_unchanged_on_error(LOCKED, "set f1 x", "needs a password to open");
     let e = filecrew::see(Path::new(LOCKED), &SeeOpts::default()).unwrap_err();
-    assert!(e.to_string().contains("encrypted"), "{e}");
+    assert!(e.to_string().contains("needs a password to open"), "{e}");
 }
 
 #[test]
@@ -462,7 +463,7 @@ fn a_pdf_without_a_form_has_no_fields_to_fill() {
     // Its page text reads, through the object streams.
     assert!(tree.contains("\npg1\n") && tree.contains("\n  Annual report\n"), "{tree}");
     assert_unchanged_on_error(PLAIN, "set f1 x", "no form fields");
-    assert_unchanged_on_error(PLAIN, "replace p1 x", "page text editing is not supported");
+    assert_unchanged_on_error(PLAIN, "replace p1 x", "page text changes only with sub");
     assert!(filecrew::see(Path::new(PLAIN), &SeeOpts { focus: Some("f1".into()), ..Default::default() }).is_err());
 }
 
@@ -872,6 +873,11 @@ fn windows_pdf_reader_renders_every_edit() {
     filecrew::run_do(&chain, "set f1 Grace", &save()).unwrap();
     filecrew::run_do(&chain, "set f1 Alan; set f3 on", &save()).unwrap();
     files.push(chain.display().to_string());
+    // Page text changed in place.
+    let text = dir.path().join("page-text.pdf");
+    std::fs::copy(PLAIN, &text).unwrap();
+    filecrew::run_do(&text, "sub pg1 '12%' '21%'; sub pg1 'Annual report' 'Annual plan'", &save()).unwrap();
+    files.push(text.display().to_string());
 
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests/pdf-check.ps1"])
@@ -1122,4 +1128,68 @@ fn a_form_saved_by_edge_reads_and_edits() {
     e.assert_appended();
     assert_eq!(e.see_before[1..6], ["f1 text name \"Edge Ada\"", "f2 text notes \"\" multiline", "f3 check agree on", "f4 choice country \"Sweden\" [Norway|Sweden|Denmark]", "f5 radio plan \"basic\" [basic|pro]"]);
     assert_eq!(e.see_after[1..6], ["f1 text name \"After Edge\"", "f2 text notes \"\" multiline", "f3 check agree off", "f4 choice country \"Sweden\" [Norway|Sweden|Denmark]", "f5 radio plan \"pro\" [basic|pro]"]);
+}
+
+// ---------- encrypted files ----------
+
+/// Files encrypted by pypdf from form.pdf, with an owner
+/// password only, so they open without one:
+///   w = pypdf.PdfWriter(clone_from=pypdf.PdfReader("form.pdf"))
+///   w.encrypt(user_password="", owner_password="owner-pw", algorithm="AES-256",
+///             permissions_flag=UserAccessPermissions(0xFFFFF0C4))   # print only
+/// enc-text.pdf has every permission; enc-locked.pdf has the
+/// user password "secret".
+#[test]
+fn an_encrypted_file_that_opens_without_a_password_is_read() {
+    let plain = see_full(FORM.as_ref());
+    for alg in ["rc4-40", "rc4-128", "aes-128", "aes-256-r5", "aes-256"] {
+        let name = format!("enc-{alg}.pdf");
+        let got = see_full(format!("tests/fixtures/{name}").as_ref());
+        assert_eq!(got[0], format!("{name} pdf 1 page, 6 form fields"));
+        assert_eq!(got[1], "· encrypted, opens without a password: read only; its owner restricts copying text");
+        // Field values (strings) and page text (streams) both decrypt.
+        assert_eq!(got[2..], plain[1..], "{alg}");
+    }
+    let text = see_full("tests/fixtures/enc-text.pdf".as_ref());
+    assert_eq!(text[1], "· encrypted, opens without a password: read only");
+    assert_eq!(text[2..], plain[1..]);
+}
+
+#[test]
+fn encrypted_files_are_not_edited_and_locked_ones_are_refused() {
+    let (_dir, path) = tmp_copy("tests/fixtures/enc-aes-256.pdf");
+    let before = std::fs::read(&path).unwrap();
+    for dry in [true, false] {
+        let e = filecrew::run_do(&path, "set name 'Grace'", &DoOpts { dry, out: None }).unwrap_err().to_string();
+        assert_eq!(e, "this PDF is encrypted; filecrew reads it but can't edit it");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let e = filecrew::see("tests/fixtures/enc-locked.pdf".as_ref(), &SeeOpts::default()).unwrap_err().to_string();
+    assert_eq!(e, "PDF needs a password to open; filecrew can't read it");
+}
+
+#[test]
+fn damaged_encryption_dictionaries_are_errors_not_panics() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    // Flip bytes all over the file, the encryption dictionary included.
+    for f in ["enc-rc4-40.pdf", "enc-aes-128.pdf", "enc-aes-256.pdf"] {
+        let good = std::fs::read(format!("tests/fixtures/{f}")).unwrap();
+        for _ in 0..120 {
+            let mut bad = good.clone();
+            for _ in 0..1 + next() % 4 {
+                let i = (next() % bad.len() as u64) as usize;
+                bad[i] = next() as u8;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("x.pdf");
+            std::fs::write(&p, &bad).unwrap();
+            let _ = filecrew::see(&p, &SeeOpts { full: true, ..Default::default() });
+        }
+    }
 }

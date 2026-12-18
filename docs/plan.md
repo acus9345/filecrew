@@ -30,8 +30,8 @@ Like deskcrew, output is compact. `see` defaults to 4,000 characters (`--budget`
 | --- | --- | --- |
 | 1 | `.docx`, `.xlsx` (done: v0.1) | round-trip tests on Word/Excel files |
 | 1 | `.pptx` (done) | round-trip tests, PowerPoint opens the result |
-| 2 | PDF forms: AcroForm fields, text/check/radio/choice via incremental update (done; page text deferred) | round-trip tests: original bytes are a prefix of the output |
-| 3 | `.odt`, `.ods`, `.odp` (done); iWork (`.pages`, `.numbers`, `.key`) (deferred) | round-trip tests, LibreOffice opens the result |
+| 2 | PDF forms: AcroForm fields, text/check/radio/choice via incremental update (done); page text read, and changed in place with `sub` (done) | round-trip tests: original bytes are a prefix of the output |
+| 3 | `.odt`, `.ods`, `.odp` (done); iWork (`.pages`, `.numbers`, `.key`) (dropped: see below) | round-trip tests, LibreOffice opens the result |
 | 4 | `.svg`, `.psd` layers' text; SQLite, `.ics`, `.vcf` | same |
 
 A format is listed in `filecrew formats` and the README only after its round-trip tests pass.
@@ -59,7 +59,7 @@ Refused for now, with a message: table header cells, cells inside a merged range
 
 1. docx: headers, footers, footnotes and comments as refs (`h1`, `f1`, `fn1`, `c1`); tracked-changes mode (`--track` writes `w:ins`/`w:del`); table row insert/delete.
 2. xlsx: range set (`set s1.B2:B5 1 2 3 4`), row insert with formula ref shifting, table header renames (update `tableN.xml` too), writing out shared formulas when their master cell is edited.
-3. PDF: xref streams and object streams (compressed cross-reference index), so newer PDF writers' files can be filled; page text editing is deferred.
-4. iWork (`.pages`, `.numbers`, `.key`) not started.
+3. PDF: `sub` across the pieces a line is drawn in; editing encrypted files.
+4. iWork (`.pages`, `.numbers`, `.key`) is dropped. The files are ZIP packages of `.iwa` parts: Snappy-compressed protobuf messages whose schemas Apple does not publish and changes between versions. Reading them means relying on reverse-engineered schemas, and there is no Pages, Numbers or Keynote on the machines filecrew is tested on to check that an edited file still opens, which is the gate every other format passed. The apps export `.docx`, `.xlsx` and `.pptx`, which filecrew edits.
 5. `see` diffs: a second `see` of the same file returns only what changed since the last read, as deskcrew does.
-6. CI on Windows and Linux; the Office and LibreOffice checks stay local, opt-in tests.
+6. CI runs on Windows, Linux and macOS; the Office and LibreOffice checks stay local, opt-in tests.

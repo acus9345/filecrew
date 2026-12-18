@@ -4,12 +4,13 @@
 //! file's `/XRefStm` stream is read together with its table. An object can
 //! sit in the file or inside an object stream (`/Type /ObjStm`). Streams may
 //! be unfiltered or one FlateDecode with a PNG predictor (see `filter`).
-//! Encryption and every other filter are refused.
+//! Every other filter is refused. An encrypted file is read when it opens
+//! without a password (see `crypt`).
 //!
 //! The input is hostile: counts, sizes and offsets are checked, inflating is
 //! capped per stream and in total, and nothing here recurses without a bound.
 
-use super::filter;
+use super::{crypt, filter};
 use super::lex::{Dict, Lexer, Obj, Val};
 use anyhow::{Result, anyhow, bail};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -54,6 +55,7 @@ enum Slot {
 /// An indirect object: where its bytes are and what they parse to.
 #[derive(Debug)]
 pub struct Indirect {
+    pub num: u32,
     pub generation: u16,
     /// Offset of the object number in `N G obj`. For an object that sits in an
     /// object stream, where its value starts in `src`.
@@ -104,6 +106,8 @@ pub struct File<'a> {
     /// What is left of [`MAX_TEXT_DECODED`].
     text_budget: Cell<usize>,
     nesting: Cell<u32>,
+    /// Set for an encrypted file that opens without a password.
+    pub security: Option<crypt::Security>,
 }
 
 fn find_last(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -168,9 +172,6 @@ impl<'a> File<'a> {
             for (num, slot) in entries {
                 xref.entry(num).or_insert(slot);
             }
-            if t.get("Encrypt").is_some() {
-                bail!("PDF is encrypted (password-protected); filecrew can't read or edit it");
-            }
             next = match t.get("Prev") {
                 None => None,
                 Some(p) => match p.int().and_then(|i| usize::try_from(i).ok()) {
@@ -190,7 +191,7 @@ impl<'a> File<'a> {
         let declared = trailer.get("Size").and_then(Obj::int).and_then(|i| u32::try_from(i).ok()).unwrap_or(0);
         let highest = xref.keys().copied().max().map_or(0, |m| m.saturating_add(1));
         let next_num = declared.max(highest);
-        Ok(File {
+        let mut file = File {
             buf,
             xref,
             trailer,
@@ -203,7 +204,18 @@ impl<'a> File<'a> {
             budget,
             text_budget: Cell::new(MAX_TEXT_DECODED),
             nesting: Cell::new(0),
-        })
+            security: None,
+        };
+        if let Some(e) = file.trailer.get("Encrypt").cloned() {
+            // Read before the handler is set, so its own strings stay as written.
+            let enc = file.resolve(&e)?;
+            let Some(dict) = enc.obj().dict() else { bail!("damaged PDF: /Encrypt is not a dictionary") };
+            let id0 = file.trailer.get("ID").and_then(Obj::array).and_then(|a| a.first()).and_then(Obj::string).unwrap_or(&[]);
+            let security = crypt::Security::open(dict, id0)?;
+            drop(enc);
+            file.security = Some(security);
+        }
+        Ok(file)
     }
 
     /// The indirect object `num`.
@@ -230,7 +242,7 @@ impl<'a> File<'a> {
         if n != u64::from(num) || g != u64::from(generation) || !lex.keyword("obj") {
             bail!("damaged PDF: the cross-reference is wrong for object {num}");
         }
-        let body = lex.parse()?;
+        let mut body = lex.parse()?;
         let (end, stream, data_at) = if lex.keyword("endobj") {
             (lex.pos, false, 0)
         } else if lex.keyword("stream") {
@@ -238,7 +250,12 @@ impl<'a> File<'a> {
         } else {
             bail!("damaged PDF: object {num} does not end with endobj");
         };
-        Ok(Indirect { generation, start: off, end, body, stream, data_at, src: None })
+        // The strings of an encrypted file are decrypted here, once. Spans
+        // still point at the encrypted bytes, which is why edits are refused.
+        if let Some(sec) = &self.security {
+            sec.strings(num, generation, &mut body);
+        }
+        Ok(Indirect { num, generation, start: off, end, body, stream, data_at, src: None })
     }
 
     /// An object inside object stream `stream`.
@@ -264,7 +281,7 @@ impl<'a> File<'a> {
             }
         };
         let body = Lexer::new(&st.data, off).parse()?;
-        Ok(Indirect { generation: 0, start: body.start, end: body.end, body, stream: false, data_at: 0, src: Some(st.data.clone()) })
+        Ok(Indirect { num, generation: 0, start: body.start, end: body.end, body, stream: false, data_at: 0, src: Some(st.data.clone()) })
     }
 
     /// The inflated object stream `num`, read once.
@@ -311,7 +328,8 @@ impl<'a> File<'a> {
         }
         let len = self.length_of(d)?;
         let raw = raw_bytes(self.buf, ind.data_at, len)?;
-        let data = decode_budgeted(raw, d, &self.budget)?;
+        let plain = self.security.as_ref().map(|s| s.stream(ind.num, ind.generation, d, raw));
+        let data = decode_budgeted(plain.as_deref().unwrap_or(raw), d, &self.budget)?;
         if first > data.len() {
             bail!("damaged PDF: object stream {num}'s /First is past its data");
         }
@@ -345,7 +363,8 @@ impl<'a> File<'a> {
         if left == 0 {
             bail!("this PDF's text streams expand to more than {} MiB in total; filecrew won't unpack more", MAX_TEXT_DECODED >> 20);
         }
-        let data = filter::decode_content(raw, d, limit.min(left))?;
+        let plain = self.security.as_ref().map(|s| s.stream(ind.num, ind.generation, d, raw));
+        let data = filter::decode_content(plain.as_deref().unwrap_or(raw), d, limit.min(left))?;
         self.text_budget.set(left.saturating_sub(data.len()));
         Ok(data)
     }

@@ -721,6 +721,12 @@ impl<'a> Word<'a> {
         format!("<{w}p>{ppr}<{w}r>{rpr}{}</{w}r></{w}p>", self.text_xml(text))
     }
 
+    /// A new paragraph in the paragraph style `id`, with no other formatting.
+    fn styled_para_xml(&self, id: &str, text: &str) -> String {
+        let w = &self.w;
+        format!("<{w}p><{w}pPr><{w}pStyle {w}val=\"{}\"/></{w}pPr><{w}r>{}</{w}r></{w}p>", esc_attr(id), self.text_xml(text))
+    }
+
     fn check_delete_para(&self, p: usize, container: usize, label: &str) -> Result<()> {
         if self.wchild(p, "pPr").and_then(|pp| self.wchild(pp, "sectPr")).is_some() {
             bail!("{label} ends a section (it holds page size and margins), so it can't be deleted");
@@ -902,8 +908,8 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                         _ => {}
                     }
                 }
-                if args.len() != 2 {
-                    bail!("{}: usage: insert [before|after] <ref> 'text'", ctx());
+                if args.len() != 2 && args.len() != 3 {
+                    bail!("{}: usage: insert [before|after] <ref> 'text' [Style]", ctx());
                 }
                 let t = word.resolve(&args[0].text).with_context(ctx)?;
                 let label = word.label(&t);
@@ -913,9 +919,21 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                     Target::Tbl { node } => (node, None),
                     _ => bail!("{}: insert goes before or after a paragraph or table", ctx()),
                 };
+                // With a style named, the new paragraph is a plain one in that
+                // style; without, it copies its neighbour's formatting.
+                let xml = match args.get(2) {
+                    Some(style) => {
+                        if styles.is_none() {
+                            styles = Some(load_styles(pkg, &part).with_context(ctx)?);
+                        }
+                        let id = find_style(styles.as_deref().unwrap_or_default(), &style.text).with_context(ctx)?;
+                        word.styled_para_xml(&id, &args[1].text)
+                    }
+                    None => word.new_para_xml(like, &args[1].text),
+                };
                 let n = word.doc.node(node);
                 let at = if before { n.start } else { n.end };
-                patches.push(Patch::insert(at, word.new_para_xml(like, &args[1].text), i));
+                patches.push(Patch::insert(at, xml, i));
                 inserted.push((lines.len(), patches.len() - 1, q(&args[1].text, 60)));
                 lines.push(String::new());
                 note_shift(node, &label);

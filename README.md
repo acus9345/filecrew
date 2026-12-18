@@ -1,8 +1,8 @@
 # filecrew
 
-Lets AI agents read Word, Excel, PowerPoint, OpenDocument and PDF files and edit them (PDF: form fields) by ref and save them without breaking the formatting. A CLI and a stdio MCP server.
+Lets AI agents read Word, Excel, PowerPoint, OpenDocument and PDF files, edit them by ref (in a PDF: form fields, and page text in place) and create new ones, without breaking the formatting. A CLI and a stdio MCP server.
 
-**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` and `.pdf` (page text read only; form fields editable).** Nothing else yet. iWork (`.pages`, `.numbers`, `.key`) is planned, and each format gets added only once it has round-trip tests ([plan](docs/plan.md)).
+**Supported: `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, the macro-enabled `.docm`, `.xlsm`, `.pptm`, and `.pdf` (form fields, and page text in place).** Nothing else: a format is added only once it has round-trip tests ([plan](docs/plan.md)). Apple's iWork files (`.pages`, `.numbers`, `.key`) are not supported, because their format is not published and an edit couldn't be checked.
 
 ```text
 $ filecrew see report.docx
@@ -30,7 +30,8 @@ saved report.docx
 - Text edits keep run formatting. `sub p3 '12%' '14%'` rewrites only the changed characters, so a bold number stays bold.
 - Saves are atomic: the new file is checked, written to a temp file next to the original, then renamed over it. If any op in a batch fails, nothing is written.
 - Saving keeps symlinks (the link stays; its target is updated), file permissions and, on Windows, hidden and system attributes. Read-only files are refused and left unchanged.
-- PDF forms are changed by an incremental update: the new file starts with the original bytes, unchanged, and the edits are appended after them.
+- A macro-enabled file (`.docm`, `.xlsm`, `.pptm`) is read and edited like its plain format. Its macros are copied byte for byte: filecrew never reads, runs or changes them.
+- PDFs are changed by an incremental update: the new file starts with the original bytes, unchanged, and the edits are appended after them.
 
 Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF forms come from LibreOffice only), reopen them, and check all of the above ([tests/roundtrip.rs](tests/roundtrip.rs), [tests/pptx.rs](tests/pptx.rs), [tests/odf.rs](tests/odf.rs), [tests/odp.rs](tests/odp.rs), [tests/pdf.rs](tests/pdf.rs)). `cargo test -- --ignored` also opens the results in Word, Excel and PowerPoint (PowerPoint also opens the .odp results), and fails if one of them has to repair a file; loads the OpenDocument results in LibreOffice; and renders the PDF results with Windows' own PDF reader. Those checks need Office, LibreOffice and Windows installed.
 
@@ -40,9 +41,9 @@ Tests edit files saved by real Word, Excel, PowerPoint and LibreOffice (the PDF 
 cargo install filecrew
 ```
 
-Needs Rust 1.89 or later. Tested on Windows and Linux.
+Needs Rust 1.89 or later. Tested on Windows, Linux and macOS.
 
-As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `filecrew_see` and `filecrew_do`.
+As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has three tools: `filecrew_see`, `filecrew_do` and `filecrew_new`.
 
 ## Reading
 
@@ -60,7 +61,7 @@ As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has two tools, `
 | `sl2.sh3.p2`, `sl3.sh2.r2.c3`, `sl3.sh2.r2.c3.p1` | paragraph, table cell, paragraph in a cell (pptx, odp) |
 | `sl2.notes`, `sl2.notes.p1` | speaker notes (pptx, odp) |
 | `f1`, or the field's name | form field (pdf). `see FILE f1` shows its type, value, options and max length |
-| `pg2`, `pg2:pg5`, `pg2.l30:pg5` | page text (pdf, read only): a page, a range of pages, or from line 30 of page 2 on |
+| `pg2`, `pg2:pg5`, `pg2.l30:pg5` | page text (pdf): a page, a range of pages, or from line 30 of page 2 on. `sub` takes a page or one line of it (`pg2`, `pg2.l30`) |
 
 Paragraph styles are short: `h1`, `title`, `li`. Sheets print as rows: `A2 North|1200|=SUM(B2:C2)→2500`. Dates and percentages show as Excel formats them (`2025-11-30`, `35.1%`). Shapes print by placeholder type (`title`, `body`), `box` for a text box, `pic "alt text"`, `table 4x3` and `group 2`. PDF fields print one line each: `f4 choice country "Norway" [Norway|Sweden|Denmark]`, then each page's text as `pg1` and its lines indented (see below).
 
@@ -77,7 +78,7 @@ A `do` reply is kept within 4,000 characters, like `see`. Change lines (`~`, `+`
 | `replace p3 'text'` | new paragraph text, keeping its style and the first run's formatting |
 | `set t1.r2.c3 'text'` | new cell text |
 | `sub p3 'old' 'new'` | replace inside a paragraph, cell or table, keeping run formatting. `sub * ...` does the whole body |
-| `insert [before] p3 'text'` | new paragraph after (or before) p3, with p3's formatting |
+| `insert [before] p3 'text' [Style]` | new paragraph after (or before) p3, with p3's formatting, or in the style named (`Title`, `h1`, `Heading2`) |
 | `delete p3` | delete a paragraph or table |
 | `style p3 Heading2` | set the paragraph style (`h2` works too) |
 
@@ -115,7 +116,7 @@ The same refs and ops as pptx. A slide is a `draw:page`, a shape any `draw:frame
 
 **odt**
 
-The same ops and refs as docx. `style` only changes between heading levels (`style p2 h2`): a plain paragraph can't become a heading, and a heading can't become plain text. Paragraphs with tracked changes are refused until the changes are accepted or rejected in the editor.
+The same ops and refs as docx; `insert` with a heading style (`h1`) makes a heading. `style` only changes between heading levels (`style p2 h2`): a plain paragraph can't become a heading, and a heading can't become plain text. Paragraphs with tracked changes are refused until the changes are accepted or rejected in the editor.
 
 **ods**
 
@@ -133,12 +134,44 @@ The same ops and refs as xlsx, with these differences:
 | `set f3 on` / `off` | check box |
 | `set f5 pro` | radio button, or a choice: one of the options (`off` clears a radio) |
 | `clear f1` | empty a text field, or turn a check box or radio off |
+| `sub pg1 'old' 'new'` | change page text in place. `sub pg1.l4 ...` looks in line 4 only |
 
 A value matches an option's display text or export value (for a radio button, its state name). An exact match wins. Failing that, the match ignores ASCII case and surrounding spaces, so `yes` picks `Yes`, and the field stores the option's own spelling. If a choice fits two or more options that differ only by case, the set is refused: use the exact spelling. An editable combo box stores typed text as typed.
 
 The value and the on/off state change, and the field's appearance is rebuilt from the field's own font when the text can be drawn with it. Otherwise the stored appearance is dropped and the file asks the viewer to redraw the fields. Page text is not editable: `replace`, `sub`, `insert`, `delete` and `style` on a PDF are refused.
 
-**PDF page text** is read, not edited. `see` prints the fields, then each page as `pg1` with its lines indented, in the order the page draws them; when the budget runs out the hint names the next line to read (`see FILE pg3.l12:pg9`). Lines are rebuilt from where each glyph lands, so rotated text joins up too. Text comes from each font's ToUnicode map, its encoding and glyph names, or a UCS-2 CMap; a glyph with none of these is left out and counted (`pg2 (14 characters without a Unicode map left out)`). A page with no text, such as a scan without an OCR layer, prints `pg3 no text`. Content streams may use FlateDecode, LZW, ASCIIHex, ASCII85 and RunLength filters; a page whose content can't be decoded prints `pg4 text not read: ...` and the rest still read.
+**PDF page text.** `see` prints the fields, then each page as `pg1` with its lines indented, in the order the page draws them; when the budget runs out the hint names the next line to read (`see FILE pg3.l12:pg9`). Lines are rebuilt from where each glyph lands, so rotated text joins up too. Text comes from each font's ToUnicode map, its encoding and glyph names, or a UCS-2 CMap. A Chinese, Japanese or Korean font with none of these is read through Adobe's character collections and the predefined CMaps (Big5, GBK, Shift-JIS, EUC, UHC and others). A glyph with no text from any of these is left out and counted (`pg2 (14 characters without a Unicode map left out)`). A page with no text, such as a scan without an OCR layer, prints `pg3 no text`. Content streams may use FlateDecode, LZW, ASCIIHex, ASCII85 and RunLength filters; a page whose content can't be decoded prints `pg4 text not read: ...` and the rest still read.
+
+**Changing PDF page text.** A PDF holds no paragraphs, only instructions that draw strings at fixed places, so `sub` changes text where it stands and lays nothing out again:
+
+- `old` must be text that one drawing instruction shows. Most files draw whole words or lines at once. When a line is drawn in several pieces, the error lists them (`"Year 2025" is on pg1 line 3, but the file draws that line as 2 pieces ("Year", " 2025")`), and each piece can be changed by itself.
+- The new characters must exist in that text's font. An embedded font usually holds only the characters the document uses, so `sub` allows the ones the page already shows in that font and refuses others by name. A font that is not embedded (Helvetica, Times and the like) takes any character of its encoding.
+- Text after the change in the same piece moves along; nothing else on the page does. The reply gives the change in width (`~ pg1.l5 "12%" -> "140%" (6.7 pt wider)`), and longer text can run into what follows it.
+- Text is not added, removed, moved or restyled, and text inside artwork that a page places (a form XObject) is not changed.
+
+**Encrypted PDFs.** A file that is encrypted but opens without a password (the owner has only restricted printing or copying) is read: RC4, AES-128 and AES-256. `see` says so on its second line. It is not edited. A file that needs a password to open is refused.
+
+## New files
+
+`filecrew new FILE` creates a blank `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods` or `.odp` and prints its tree. `filecrew new FILE "op; op"` fills it in the same call. It never overwrites a file.
+
+```text
+$ filecrew new notes.docx "insert before p1 'Trip notes' Title; insert before p1 'Day one' h1; replace p1 'Arrived at noon.'"
++ p1 "Trip notes"
++ p2 "Day one"
+~ p1 "Arrived at noon."
+· refs after p1 shifted
+created notes.docx
+$ filecrew see notes.docx
+notes.docx docx 3 paragraphs, 0 tables, 0 images
+p1 title "Trip notes"
+p2 h1 "Day one"
+p3 "Arrived at noon."
+```
+
+Refs are fixed for the whole batch, so a document is built by inserting before `p1` in reading order and replacing `p1` last.
+
+A new document has one empty paragraph (`p1`), a new workbook one sheet (`s1`), and a new deck one slide with an empty title (`sl1.sh1`) and subtitle (`sl1.sh2`). The blank files were saved by Word, Excel, PowerPoint and LibreOffice, so they carry those apps' own default styles; the author, company and dates were removed, and the creation time is set when the file is made. Rows and columns come into being as cells are set. Slides can't be added yet, so a new deck has one.
 
 ## Performance
 
@@ -154,10 +187,11 @@ filecrew refuses most of these with a message rather than risk the file:
 - ods: merged cells other than their top-left cell, matrix formulas, and whole-column or whole-row references.
 - odp: the same as pptx (slides can't be added, deleted, reordered or duplicated; masters and layouts, pictures, charts, objects and groups themselves are read only; a text shape that an animation targets isn't deleted; a paragraph holding a field isn't replaced; `style`), plus covered and repeated table cells, and `.fodp` (flat) and `.otp` (template) files.
 - pptx: adding, deleting, reordering or duplicating slides; masters and layouts; pictures, charts, SmartArt, embedded objects and groups themselves (read only; a group's shapes are editable); deleting an animated shape; replacing a paragraph that holds a slide-number field (use `sub` around the field); `style`.
-- pdf: editing page text (all text ops); reading text in fonts with neither a Unicode map nor a known encoding (often older CJK files); encrypted files; streams with a filter other than FlateDecode in the cross-reference or object streams (xref streams and object streams are otherwise read and updated); signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
-- Password-protected files, `.doc`/`.xls`/`.ppt`, `.docm`/`.xlsm`/`.pptm`, templates (`.dotx`, `.xltx`, `.potx`), slideshows (`.ppsx`).
+- pdf: adding, removing, moving or restyling page text (`sub` changes it in place, within the limits above); reading text in fonts with no Unicode map, known encoding or CJK character collection; editing encrypted files, and reading ones that need a password; streams with a filter other than FlateDecode in the cross-reference or object streams (xref streams and object streams are otherwise read and updated); signed or certified files; XFA forms; read-only fields; push buttons, signature, password, file-select, comb and rich text fields; values longer than the field's maximum length.
+- Password-protected Office files, `.doc`/`.xls`/`.ppt`, templates (`.dotx`, `.xltx`, `.potx`), slideshows (`.ppsx`), Apple iWork files. Editing or adding macros (they are kept as they are).
+- Creating a PDF or a macro-enabled file.
 - Hardlinked files: a save writes a new file, so other hard links keep the old content.
 
 ## License
 
-MIT
+MIT. The CJK tables in `src/pdf/cjk.bin` are built from Adobe's CMap resources, which are under the BSD 3-Clause license ([LICENSE-ADOBE-CMAP](LICENSE-ADOBE-CMAP)).

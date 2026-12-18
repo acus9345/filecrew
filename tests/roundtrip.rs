@@ -28,11 +28,11 @@ fn rebuild_without_changes_is_identical() {
 
 #[test]
 fn unsupported_formats_are_refused() {
-    // Keynote stays unsupported; other formats get switched on one at a time.
+    // Keynote's format is not published, so it stays unsupported.
     let e = filecrew::see(Path::new("deck.key"), &SeeOpts::default()).unwrap_err();
-    assert!(e.to_string().contains("not supported yet"), "{e}");
+    assert!(e.to_string().contains("is not supported: the format is not published"), "{e}");
     let e = filecrew::run_do(Path::new("deck.key"), "set p1 x", &DoOpts { dry: true, out: None }).unwrap_err();
-    assert!(e.to_string().contains("not supported yet"), "{e}");
+    assert!(e.to_string().contains("is not supported: the format is not published"), "{e}");
 }
 
 // ---------- docx ----------

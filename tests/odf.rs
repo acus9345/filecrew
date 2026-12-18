@@ -186,9 +186,9 @@ fn odf_formats_are_listed_as_supported() {
     for ext in ["odt", "ods"] {
         assert!(filecrew::SUPPORTED.iter().any(|(e, _)| *e == ext), ".{ext} not listed");
     }
-    // iWork stays planned.
+    // iWork is not: its format is not published.
     let e = filecrew::see(Path::new("deck.key"), &SeeOpts::default()).unwrap_err();
-    assert!(e.to_string().contains("not supported yet"), "{e}");
+    assert!(e.to_string().contains("is not supported: the format is not published"), "{e}");
 }
 
 // ---------- odt: reading ----------

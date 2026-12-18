@@ -32,7 +32,8 @@ fn rel_id<'n>(n: &'n Node) -> Option<&'n str> {
     n.attrs.iter().find(|(k, _)| k.ends_with(":id")).map(|(_, v)| v.as_ref())
 }
 
-/// Refuse templates, slide shows and macro-enabled decks by content type.
+/// Refuse templates and slide shows by content type. A macro-enabled deck
+/// (`.pptm`) is a plain presentation plus macro parts, which stay untouched.
 fn check_main_type(pkg: &Package, main: &str) -> Result<()> {
     let Some(bytes) = pkg.read_opt("[Content_Types].xml")? else { return Ok(()) };
     let doc = Doc::parse(&bytes)?;
@@ -42,19 +43,17 @@ fn check_main_type(pkg: &Package, main: &str) -> Result<()> {
             continue;
         }
         let ct = n.attr("ContentType").unwrap_or_default();
-        if ct.ends_with("presentationml.presentation.main+xml") {
+        if ct.ends_with("presentationml.presentation.main+xml") || ct.ends_with("presentation.macroEnabled.main+xml") {
             return Ok(());
         }
-        let what = if ct.contains("macroEnabled") {
-            "a macro-enabled presentation"
-        } else if ct.contains("template") {
+        let what = if ct.contains("template") {
             "a template"
         } else if ct.contains("slideshow") {
             "a slide show"
         } else {
             "not a plain presentation"
         };
-        bail!("this is {what} ({ct}); filecrew edits plain .pptx presentations only");
+        bail!("this is {what} ({ct}); filecrew edits .pptx and .pptm presentations only");
     }
     Ok(())
 }

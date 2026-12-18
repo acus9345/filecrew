@@ -1,22 +1,25 @@
 [package]
 name = "filecrew"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-license = "MIT"
+license = "MIT AND BSD-3-Clause"
 authors = ["acus9345"]
 repository = "https://github.com/acus9345/filecrew"
 readme = "README.md"
-description = "Edit Word, Excel, PowerPoint, OpenDocument and PDF form files from AI agents by ref, keeping every untouched byte of the original."
+description = "Read, edit and create Word, Excel, PowerPoint and OpenDocument files, and read and edit PDFs, from AI agents by ref, keeping every untouched byte of the original."
 keywords = ["ooxml", "opendocument", "pdf", "mcp", "cli"]
 categories = ["command-line-utilities", "parsing"]
 
 [dependencies]
+aes = "0.9.4"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+md-5 = "0.11.0"
 quick-xml = "0.42"
 serde_json = "1"
+sha2 = "0.11.3"
 tempfile = "3"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 

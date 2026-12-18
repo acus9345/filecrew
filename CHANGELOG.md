@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 — 2026-12-18
+
+### Added
+
+- `filecrew new FILE ["op; op"]` (MCP tool `filecrew_new`): creates a blank `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods` or `.odp` and runs ops on it in the same call. It never overwrites a file. The blank files were saved by Word, Excel, PowerPoint and LibreOffice and carry no author, company, dates or machine paths; the creation time is set when the file is made.
+- docx, odt: `insert [before] REF 'text' [Style]` takes an optional paragraph style (`Title`, `h1`, `Heading2`).
+- Macro-enabled Office files (`.docm`, `.xlsm`, `.pptm`) are read and edited like their plain formats. Macros are copied byte for byte and never read, run or changed. `--out` must keep the file's extension.
+- PDF page text can be changed in place: `sub pg1 'old' 'new'`, or `sub pg1.l4 ...` for one line. `old` must be text one drawing operator shows; the new characters must exist in that text's font (for an embedded font, the characters the page already shows in it); nothing is laid out again, and the reply gives the change in width. The page gets one new content stream by incremental update. Text is not added, removed or restyled.
+- Encrypted PDFs that open without a password are read (RC4 40 to 128-bit, AES-128, AES-256; revisions 2 to 6). They are not edited. A file that needs a password is refused with a message that says so.
+- PDF text in Chinese, Japanese and Korean fonts that have no ToUnicode map is read through Adobe's character collections (CNS1, GB1, Japan1, Korea1, KR) and 22 predefined CMaps (Big5, GBK, Shift-JIS, EUC, UHC and others). The tables are built from Adobe's CMap resources (BSD 3-Clause; see `LICENSE-ADOBE-CMAP`), so the crate's license is now `MIT AND BSD-3-Clause`.
+
+### Changed
+
+- Apple iWork files (`.pages`, `.numbers`, `.key`) are refused as not supported, with the reason (the format is not published). The message used to say they were planned.
+- New dependencies: `md-5`, `sha2` and `aes`, for reading encrypted PDFs.
+- CI also runs on macOS.
+
 ## 0.2.1 — 2026-12-16
 
 - PDF page text in `see`: each page prints as `pg1` with its lines, after the form fields. Zoom with `pg2`, `pg2:pg5` or `pg2.l30:pg5`. Reads ToUnicode maps, standard encodings, `/Differences` glyph names and UCS-2 CMaps; follows form XObjects; joins rotated text into lines. Read only.

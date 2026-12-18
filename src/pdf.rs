@@ -13,8 +13,8 @@
 //! Refs are `f1`, `f2`... for the form's fields in tree order; a field's full
 //! name (`name`, `addr.city`) works too. Ops: `set <field> <value>` (text, a
 //! choice option, a radio state, `on`/`off` for a check box) and
-//! `clear <field>`. Page text is read (`pg1`, `pg2.l30:pg5`, see [`pages`])
-//! but not editable.
+//! `clear <field>`. Page text is read (`pg1`, `pg2.l30:pg5`, see [`pages`]);
+//! `sub pg1 'old' 'new'` changes text one show operator draws (see [`retext`]).
 //!
 //! The update changes only what a field edit needs: the field's `/V`, its
 //! widgets' `/AS` (check boxes and radios) or `/AP` (text and choice fields,
@@ -31,13 +31,16 @@
 //! and object sizes are bounded, and no input can panic it.
 
 mod ap;
+mod cjk;
 mod content;
+mod crypt;
 mod file;
 mod filter;
 mod fonts;
 mod form;
 mod lex;
 mod pages;
+mod retext;
 mod text;
 mod update;
 
@@ -73,6 +76,10 @@ pub fn see(bytes: &[u8], name: &str, opts: &SeeOpts) -> Result<String> {
             None => "unknown page count".to_string(),
         };
         out.force(&format!("{name} pdf {pages_text}, {}", plural(n, "form field")));
+        if let Some(sec) = &file.security {
+            let copy = if sec.restricts_copy { "; its owner restricts copying text" } else { "" };
+            out.force(&format!("· encrypted, opens without a password: read only{copy}"));
+        }
         if let Some(e) = &tree_err {
             out.force(&format!("· page text not read: {e}"));
         }
@@ -205,23 +212,26 @@ fn emit_pages(
 }
 
 pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> {
-    // Verbs are checked before the file is opened: page text can't be edited
-    // in any PDF, so say so whatever the file is.
+    // Verbs are checked before the file is opened: what a PDF edit can do is
+    // the same whatever the file is.
     for (i, op) in ops.iter().enumerate() {
         let ctx = || format!("op {} `{}`", i + 1, op.source);
         match op.verb.as_str() {
-            "set" | "clear" => {}
-            "replace" | "sub" | "insert" | "delete" | "style" => bail!(
-                "{}: PDF page text editing is not supported; only form fields. Use set <field> '<value>' or clear <field>",
+            "set" | "clear" | "sub" => {}
+            "replace" | "insert" | "delete" | "style" => bail!(
+                "{}: a PDF's page text changes only with sub pgN 'old' 'new' (text is not added, removed or restyled); form fields with set <field> '<value>' or clear <field>",
                 ctx()
             ),
-            v => bail!("{}: unknown verb '{v}' for pdf; use set, clear", ctx()),
+            v => bail!("{}: unknown verb '{v}' for pdf; use set, clear, sub", ctx()),
         }
     }
     let file = File::open(bytes)?;
+    if file.security.is_some() {
+        bail!("this PDF is encrypted; filecrew reads it but can't edit it");
+    }
     let form = Form::load(&file)?;
-    if form.fields.is_empty() {
-        bail!("this PDF has no form fields to fill; filecrew edits form fields only, not page text");
+    if form.fields.is_empty() && ops.iter().any(|op| op.verb != "sub") {
+        bail!("this PDF has no form fields to fill");
     }
     form.check_editable_file()?;
     if file.next_num > update::MAX_OBJECT {
@@ -236,9 +246,26 @@ pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> 
     // order the ops first named it.
     let mut order: Vec<usize> = Vec::new();
     let mut changes: HashMap<usize, Change> = HashMap::new();
+    let mut text_edits: Vec<retext::Edit> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let ctx = || format!("op {} `{}`", i + 1, op.source);
         let (field, change) = match op.verb.as_str() {
+            "sub" => {
+                op.expect_args(3, "sub pgN 'old' 'new'").with_context(ctx)?;
+                let r = op.args[0].text.trim().to_ascii_lowercase();
+                let (page, line) = match page_ref(&r).filter(|_| !r.contains(':')) {
+                    Some((p, l, _)) => (p, r.contains(".l").then_some(l)),
+                    None => bail!("{}: sub changes page text, so its ref is a page or a line of one: pg1, pg2.l14", ctx()),
+                };
+                text_edits.push(retext::Edit {
+                    page,
+                    line,
+                    old: op.args[1].text.clone(),
+                    new: op.args[2].text.clone(),
+                    ctx: ctx(),
+                });
+                continue;
+            }
             "set" => {
                 op.expect_args(2, "set <field> <value>").with_context(ctx)?;
                 let f = form.resolve_ref(&op.args[0].text).with_context(ctx)?;
@@ -277,8 +304,21 @@ pub fn plan(bytes: &[u8], ops: &[Op]) -> Result<(Vec<String>, Option<Vec<u8>>)> 
             field_list(&dropped)
         ));
     }
+    let mut expects = Vec::new();
+    if !text_edits.is_empty() {
+        let pages = pages::pages(&file).context("can't read the pages")?;
+        for e in &mut text_edits {
+            if e.page == 0 || e.page > pages.len() {
+                bail!("{}: no page pg{}; this PDF has {}", e.ctx, e.page, plural(pages.len(), "page"));
+            }
+            e.page -= 1;
+        }
+        let (text_lines, x) = retext::apply(&file, &pages, &text_edits, &mut upd)?;
+        lines.extend(text_lines);
+        expects = x;
+    }
     let out = upd.write(&file)?;
-    verify(bytes, &out, &form, &changes)?;
+    verify(bytes, &out, &form, &changes, &expects)?;
     Ok((lines, Some(out)))
 }
 
@@ -294,7 +334,7 @@ fn field_list(names: &[String]) -> String {
 
 /// Re-read the new file: the original is an exact prefix, every field is
 /// still there, edited fields hold what was asked and the rest are as they were.
-fn verify(orig: &[u8], out: &[u8], before: &Form, changes: &HashMap<usize, Change>) -> Result<()> {
+fn verify(orig: &[u8], out: &[u8], before: &Form, changes: &HashMap<usize, Change>, text: &[retext::Expect]) -> Result<()> {
     if !out.starts_with(orig) {
         bail!("internal error: the update does not keep the original bytes");
     }
@@ -315,6 +355,10 @@ fn verify(orig: &[u8], out: &[u8], before: &Form, changes: &HashMap<usize, Chang
         if got != want {
             bail!("internal error: f{} reads back as {} instead of {}", i + 1, q(&got, 40), q(&want, 40));
         }
+    }
+    if !text.is_empty() {
+        let pages = pages::pages(&file).context("internal error: the updated pages do not read")?;
+        retext::verify(&file, &pages, text)?;
     }
     Ok(())
 }

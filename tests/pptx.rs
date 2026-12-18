@@ -81,8 +81,8 @@ fn rebuild_without_changes_is_identical() {
 }
 
 #[test]
-fn macro_template_and_slideshow_extensions_are_refused() {
-    for f in ["deck.pptm", "deck.potx", "deck.ppsx"] {
+fn template_and_slideshow_extensions_are_refused() {
+    for f in ["deck.potx", "deck.ppsx"] {
         let e = filecrew::see(Path::new(f), &SeeOpts::default()).unwrap_err().to_string();
         assert!(e.contains("unsupported file type") || e.contains("not supported"), "{f}: {e}");
     }

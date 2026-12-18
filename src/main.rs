@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// See and edit Word, Excel, PowerPoint, OpenDocument and PDF form files by ref, keeping the original intact.
+/// See, edit and create Word, Excel, PowerPoint and OpenDocument files, and see and edit PDFs, by ref, keeping the original intact.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -40,6 +40,12 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
+    /// Create a blank .docx, .xlsx, .pptx, .odt, .ods or .odp, then run OPS on it if given. Never overwrites a file.
+    New {
+        file: PathBuf,
+        /// Edits to run on the new file, as for `do`. Use - to read them from stdin.
+        ops: Option<String>,
+    },
     /// List the formats filecrew can edit.
     Formats,
     /// Run as a stdio MCP server.
@@ -60,9 +66,23 @@ fn main() -> ExitCode {
             let run = if full { filecrew::run_do_full } else { filecrew::run_do };
             ops.and_then(|ops| run(&file, &ops, &DoOpts { dry, out }))
         }
+        Cmd::New { file, ops } => {
+            let ops = match ops.as_deref() {
+                Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s).map(|_| Some(s)).map_err(Into::into)
+                }
+                _ => Ok(ops),
+            };
+            ops.and_then(|ops| filecrew::new_file(&file, ops.as_deref(), filecrew::DEFAULT_BUDGET))
+        }
         Cmd::Formats => Ok(filecrew::SUPPORTED
             .iter()
             .map(|(e, d)| format!(".{e}  {d}"))
+            .chain(std::iter::once(format!(
+                "{}  Macro-enabled Word, Excel and PowerPoint files: as above; macros are kept as they are and never run",
+                filecrew::MACRO.iter().map(|(e, _)| format!(".{e}")).collect::<Vec<_>>().join(" ")
+            )))
             .collect::<Vec<_>>()
             .join("\n")),
         Cmd::Mcp => filecrew::mcp::serve().map(|_| String::new()),

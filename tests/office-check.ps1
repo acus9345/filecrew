@@ -8,7 +8,7 @@ $word = $null; $xl = $null; $ppt = $null
 try {
     foreach ($f in $Files) {
         $p = (Resolve-Path $f).Path
-        if ($p -like '*.docx') {
+        if ($p -like '*.docx' -or $p -like '*.docm') {
             if (-not $word) { $word = New-Object -ComObject Word.Application; $word.Visible = $false; $word.DisplayAlerts = 0 }
             try {
                 # Open(FileName, ConfirmConversions, ReadOnly, AddToRecentFiles, ..., OpenAndRepair=false)
@@ -21,7 +21,7 @@ try {
                 }
                 $d.Close(0)
             } catch { Write-Output "FAIL $f $($_.Exception.Message)"; $fail++ }
-        } elseif ($p -like '*.xlsx') {
+        } elseif ($p -like '*.xlsx' -or $p -like '*.xlsm') {
             if (-not $xl) { $xl = New-Object -ComObject Excel.Application; $xl.Visible = $false; $xl.DisplayAlerts = $false }
             try {
                 $wb = $xl.Workbooks.Open($p, 0, $true)
@@ -37,7 +37,7 @@ try {
                 }
                 $wb.Close($false)
             } catch { Write-Output "FAIL $f $($_.Exception.Message)"; $fail++ }
-        } elseif ($p -like '*.pptx' -or $p -like '*.odp') {   # PowerPoint opens .odp too
+        } elseif ($p -like '*.pptx' -or $p -like '*.pptm' -or $p -like '*.odp') {   # PowerPoint opens .odp too
             if (-not $ppt) { $ppt = New-Object -ComObject PowerPoint.Application }
             try {
                 # Open(FileName, ReadOnly, Untitled, WithWindow); msoTrue = -1, msoFalse = 0.

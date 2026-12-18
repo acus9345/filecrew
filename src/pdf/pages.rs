@@ -90,9 +90,56 @@ pub struct PageText {
 pub struct FontCache(HashMap<u32, Option<Rc<Font>>>);
 
 pub fn text(file: &File, page: &Page, fonts: &mut FontCache) -> Result<PageText> {
+    Ok(read(file, page, fonts, false)?.text)
+}
+
+/// One show operator (`Tj`, `TJ`, `'`, `"`) of a page's own content stream.
+pub struct Piece {
+    /// The operand in [`Content::data`]: a string, or the array of `TJ`.
+    pub operand: Obj,
+    pub op: Vec<u8>,
+    /// Where the operator word ends in the data.
+    pub op_end: usize,
+    pub font: Rc<Font>,
+    /// Size of the text on the page, in points.
+    pub size: f64,
+    /// The line of [`PageText::lines`] it is part of, from 1.
+    pub line: usize,
+    pub glyphs: Vec<PieceGlyph>,
+}
+
+pub struct PieceGlyph {
+    /// What it reads as; `None` when the font gives no text for it.
+    pub text: Option<String>,
+    /// The string it is in (the index in a `TJ` array, else 0) and its bytes there.
+    pub item: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Advance for a 1-point font.
+    pub width: f64,
+    /// A gap in a `TJ` array wide enough to read as a space, not a glyph.
+    pub gap: bool,
+}
+
+/// A page's content as one piece of data, and what its text operators show.
+pub struct Content {
+    pub data: Vec<u8>,
+    pub text: PageText,
+    pub pieces: Vec<Piece>,
+    /// Per font (by address): the characters this page shows in it, and their codes.
+    pub seen: HashMap<usize, Seen>,
+}
+
+/// Read a page for editing its text.
+pub fn content(file: &File, page: &Page, fonts: &mut FontCache) -> Result<Content> {
+    read(file, page, fonts, true)
+}
+
+fn read(file: &File, page: &Page, fonts: &mut FontCache, record: bool) -> Result<Content> {
     let d = page.obj.dict().cloned().unwrap_or_default();
     let mut data = Vec::new();
-    let mut run = Run { file, fonts, decoded: 0, calls: 0, layout: Layout::default(), stack: Vec::new() };
+    let mut run =
+        Run { file, fonts, decoded: 0, calls: 0, layout: Layout::default(), stack: Vec::new(), record: record.then(Record::default) };
     if let Some(c) = d.get("Contents") {
         let r = file.resolve(c)?;
         let parts: Vec<Obj> = match r.obj().array() {
@@ -108,8 +155,23 @@ pub fn text(file: &File, page: &Page, fonts: &mut FontCache) -> Result<PageText>
         }
     }
     run.exec(&data, page.resources.as_ref(), Matrix::IDENTITY, 0)?;
-    Ok(run.layout.finish())
+    let rec = run.record.take().unwrap_or_default();
+    Ok(Content { text: run.layout.finish(), data, pieces: rec.pieces, seen: rec.seen })
 }
+
+#[derive(Default)]
+struct Record {
+    pieces: Vec<Piece>,
+    seen: HashMap<usize, Seen>,
+}
+
+/// The font is held so that its address, the key, can't be given to another
+/// font while the page is read.
+pub type Seen = (Rc<Font>, HashMap<char, Vec<u8>>);
+
+/// A `TJ` number below this (thousandths of the font size, leftwards
+/// negative) leaves a gap that reads as a space, as [`Layout::glyph`] has it.
+const GAP: f64 = -200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Matrix([f64; 6]);
@@ -162,6 +224,8 @@ struct Run<'r, 'f, 'a> {
     layout: Layout,
     /// Form XObjects being drawn, so one that draws itself is not followed.
     stack: Vec<u32>,
+    /// Set when the page is read for editing.
+    record: Option<Record>,
 }
 
 impl Run<'_, '_, '_> {
@@ -275,22 +339,30 @@ impl Run<'_, '_, '_> {
                         tm = tlm;
                     }
                     if let Some(Val::Str(s)) = last.map(|o| &o.val) {
-                        self.show(&gs, &mut tm, s);
+                        let mut shown = Shown::default();
+                        self.show(&gs, &mut tm, s, 0, &mut shown);
+                        self.keep(depth, data, op, last, &gs, shown);
                     }
                 }
                 b"TJ" => {
                     if let Some(items) = last.and_then(Obj::array) {
-                        for it in items {
+                        let mut shown = Shown::default();
+                        for (i, it) in items.iter().enumerate() {
                             match &it.val {
-                                Val::Str(s) => self.show(&gs, &mut tm, s),
+                                Val::Str(s) => self.show(&gs, &mut tm, s, i, &mut shown),
                                 _ => {
                                     if let Some(n) = num(Some(it)) {
                                         let tx = -n / 1000.0 * gs.size * gs.scale;
                                         tm = Matrix::translate(tx, 0.0).then(tm);
+                                        if n < GAP && self.record.is_some() {
+                                            let text = Some(" ".to_string());
+                                            shown.glyphs.push(PieceGlyph { text, item: i, from: 0, to: 0, width: -n / 1000.0, gap: true });
+                                        }
                                     }
                                 }
                             }
                         }
+                        self.keep(depth, data, op, last, &gs, shown);
                     }
                 }
                 b"Do" => {
@@ -331,9 +403,46 @@ impl Run<'_, '_, '_> {
         r
     }
 
-    fn show(&mut self, gs: &TextState, tm: &mut Matrix, s: &[u8]) {
+    /// Keep a show operator of the page's own content (not a form's) for editing.
+    fn keep(&mut self, depth: usize, data: &[u8], op: &[u8], operand: Option<&Obj>, gs: &TextState, shown: Shown) {
+        let (Some(rec), Some(operand), Some(font)) = (&mut self.record, operand, &gs.font) else { return };
+        if depth > 0 || shown.glyphs.is_empty() {
+            return;
+        }
+        // `op` is a slice of `data`, so this is where the operator ends.
+        let op_end = (op.as_ptr() as usize).wrapping_sub(data.as_ptr() as usize).wrapping_add(op.len());
+        if op_end > data.len() || op_end < operand.end {
+            return;
+        }
+        rec.pieces.push(Piece {
+            operand: operand.clone(),
+            op: op.to_vec(),
+            op_end,
+            font: font.clone(),
+            size: shown.size,
+            line: shown.line.max(1),
+            glyphs: shown.glyphs,
+        });
+    }
+
+    fn show(&mut self, gs: &TextState, tm: &mut Matrix, s: &[u8], item: usize, shown: &mut Shown) {
         let Some(font) = gs.font.clone() else { return };
+        let mut at = 0;
+        let seen = self.record.as_mut().map(|r| &mut r.seen.entry(Rc::as_ptr(&font) as usize).or_insert_with(|| (font.clone(), HashMap::new())).1);
+        let recording = seen.is_some();
+        let mut seen = seen;
         font.glyphs(s, |g| {
+            if recording {
+                let code = s.get(at..at + g.len).unwrap_or(&[]);
+                if let (Some(seen), Some(t)) = (seen.as_deref_mut(), &g.text) {
+                    let mut cs = t.chars();
+                    if let (Some(c), None) = (cs.next(), cs.next()) {
+                        seen.entry(c).or_insert_with(|| code.to_vec());
+                    }
+                }
+                shown.glyphs.push(PieceGlyph { text: g.text.clone(), item, from: at, to: at + g.len, width: g.width, gap: false });
+                at += g.len;
+            }
             let trm = Matrix([gs.size * gs.scale, 0.0, 0.0, gs.size, 0.0, gs.rise]).then(*tm).then(gs.ctm);
             let size = (trm.0[2].powi(2) + trm.0[3].powi(2)).sqrt();
             let tx = (g.width * gs.size + gs.char_space + if g.space { gs.word_space } else { 0.0 }) * gs.scale;
@@ -341,8 +450,35 @@ impl Run<'_, '_, '_> {
             let end = Matrix([gs.size * gs.scale, 0.0, 0.0, gs.size, 0.0, gs.rise]).then(next).then(gs.ctm);
             let g_at = (trm.0[4], trm.0[5]);
             self.layout.glyph(g_at, (end.0[4], end.0[5]), (trm.0[0], trm.0[1]), size, g.text.as_deref());
+            if recording && shown.line == 0 {
+                shown.line = self.layout.lines.len() + 1;
+                shown.size = if size.is_finite() { size } else { 0.0 };
+            }
             *tm = next;
         });
+    }
+}
+
+/// What one show operator drew, while the page is read for editing.
+#[derive(Default)]
+struct Shown {
+    glyphs: Vec<PieceGlyph>,
+    line: usize,
+    size: f64,
+}
+
+/// A character as page text has it: white space and control characters are
+/// a space, ligatures are spelled out, and soft hyphens are dropped.
+pub fn spell(c: char, mut put: impl FnMut(char)) {
+    match c {
+        'ﬀ' => "ff".chars().for_each(put),
+        'ﬁ' => "fi".chars().for_each(put),
+        'ﬂ' => "fl".chars().for_each(put),
+        'ﬃ' => "ffi".chars().for_each(put),
+        'ﬄ' => "ffl".chars().for_each(put),
+        '\u{AD}' => {}
+        c if c.is_whitespace() || c.is_control() => put(' '),
+        c => put(c),
     }
 }
 
@@ -385,19 +521,11 @@ impl Layout {
         match text {
             Some(t) => {
                 for c in t.chars() {
-                    let c = if c.is_whitespace() || c.is_control() { ' ' } else { c };
-                    if c == ' ' && (self.cur.is_empty() || self.cur.ends_with(' ')) {
-                        continue;
-                    }
-                    match c {
-                        'ﬀ' => self.cur.push_str("ff"),
-                        'ﬁ' => self.cur.push_str("fi"),
-                        'ﬂ' => self.cur.push_str("fl"),
-                        'ﬃ' => self.cur.push_str("ffi"),
-                        'ﬄ' => self.cur.push_str("ffl"),
-                        '\u{AD}' => {}
-                        c => self.cur.push(c),
-                    }
+                    spell(c, |c| {
+                        if c != ' ' || !(self.cur.is_empty() || self.cur.ends_with(' ')) {
+                            self.cur.push(c);
+                        }
+                    });
                     self.chars += 1;
                 }
             }

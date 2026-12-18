@@ -3,11 +3,13 @@
 //!
 //! Text comes from the font's `/ToUnicode` map when it has one; otherwise a
 //! simple font's encoding (a standard one, plus `/Differences` glyph names),
-//! or for a composite font a `UCS2`/`UTF16` CMap whose codes are the text.
+//! or for a composite font a `UCS2`/`UTF16` CMap whose codes are the text,
+//! or a CJK character collection whose CIDs have known characters (`cjk`).
 //! A code with none of these is "unmapped": the caller leaves it out and
 //! counts it. Widths only place the text, so a missing width is a guess.
 
 use super::ap::builtin_width;
+use super::cjk;
 use super::content::for_each_op;
 use super::file::File;
 use super::lex::{Dict, Obj, Val};
@@ -25,6 +27,9 @@ pub struct Font {
     to_unicode: Option<CMap>,
     /// Glyph-space units to text-space units (1/1000, or a Type 3 font's matrix).
     scale: f64,
+    /// A one-byte font that is not embedded: the viewer brings its own copy,
+    /// which has every character of the encoding, not only those the file uses.
+    full: bool,
 }
 
 enum Kind {
@@ -37,6 +42,12 @@ enum Kind {
         default_width: f64,
         /// Sorted, non-overlapping `(first, last, width)` by CID.
         widths: Vec<(u32, u32, f64)>,
+        /// A predefined CJK CMap (`ETen-B5-H`): codes to CIDs. Without one
+        /// the code is the CID.
+        encoding: Option<&'static cjk::Encoding>,
+        /// The font's CJK character collection: what each CID stands for,
+        /// for codes the `/ToUnicode` map (if any) doesn't cover.
+        collection: Option<&'static cjk::Collection>,
     },
 }
 
@@ -54,6 +65,8 @@ pub struct Glyph {
     pub width: f64,
     /// A single-byte code 32, which word spacing applies to.
     pub space: bool,
+    /// Bytes of the string this glyph's code took.
+    pub len: usize,
 }
 
 impl Font {
@@ -64,23 +77,48 @@ impl Font {
                 for &b in s {
                     let i = usize::from(b);
                     let t = self.to_unicode.as_ref().and_then(|m| m.get(u32::from(b))).or_else(|| text[i].clone());
-                    each(Glyph { text: t, width: widths[i] * self.scale, space: b == 32 });
+                    each(Glyph { text: t, width: widths[i] * self.scale, space: b == 32, len: 1 });
                 }
             }
-            Kind::Composite { codespace, unicode_codes, default_width, widths } => {
+            Kind::Composite { codespace, unicode_codes, default_width, widths, encoding, collection } => {
                 let mut i = 0;
                 while i < s.len() {
                     let len = code_len(codespace, &s[i..]);
                     let code = s[i..i + len].iter().fold(0u32, |a, &b| a << 8 | u32::from(b));
                     i += len;
+                    let cid = match encoding {
+                        Some(e) => e.cid(len, code),
+                        None => Some(code),
+                    };
                     let t = self.to_unicode.as_ref().and_then(|m| m.get(code)).or_else(|| {
-                        if *unicode_codes { char::from_u32(code).filter(|c| !c.is_control()).map(String::from) } else { None }
+                        if *unicode_codes {
+                            char::from_u32(code).filter(|c| !c.is_control()).map(String::from)
+                        } else {
+                            collection.zip(cid).and_then(|(c, cid)| c.text(cid))
+                        }
                     });
-                    let w = lookup_width(widths, code).unwrap_or(*default_width);
-                    each(Glyph { text: t, width: w * self.scale, space: len == 1 && code == 32 });
+                    let w = cid.and_then(|cid| lookup_width(widths, cid)).unwrap_or(*default_width);
+                    each(Glyph { text: t, width: w * self.scale, space: len == 1 && code == 32, len });
                 }
             }
         }
+    }
+
+    /// The code that shows `c`, for a font that has all of its encoding's
+    /// characters. An embedded font may hold only the ones the file uses, so
+    /// it gives none here.
+    pub fn code_for(&self, c: char) -> Option<Vec<u8>> {
+        let Kind::Simple { text, .. } = &self.kind else { return None };
+        if !self.full {
+            return None;
+        }
+        let mut buf = [0u8; 4];
+        let want: &str = c.encode_utf8(&mut buf);
+        (0..=255u8).find(|&b| {
+            let t = self.to_unicode.as_ref().and_then(|m| m.get(u32::from(b)));
+            t.as_deref().or(text[usize::from(b)].as_deref()) == Some(want)
+        })
+        .map(|b| vec![b])
     }
 
     /// Read the font dictionary `o` (a value from a `/Font` resource dictionary).
@@ -113,7 +151,9 @@ impl Font {
         let flags = desc.and_then(|d| d.get("Flags")).and_then(Obj::int).unwrap_or(0);
         let text = simple_encoding(file, fd, subtype, &base, flags)?;
         let widths = simple_widths(file, fd, desc, &base)?;
-        Ok(Font { kind: Kind::Simple { text, widths }, to_unicode, scale })
+        let embedded = desc.is_some_and(|d| ["FontFile", "FontFile2", "FontFile3"].iter().any(|k| d.get(k).is_some()));
+        let full = subtype != b"Type3" && !embedded;
+        Ok(Font { kind: Kind::Simple { text, widths }, to_unicode, scale, full })
     }
 }
 
@@ -137,13 +177,18 @@ fn lookup_width(widths: &[(u32, u32, f64)], cid: u32) -> Option<f64> {
 fn load_composite(file: &File, fd: &Dict, to_unicode: Option<CMap>) -> Result<Font> {
     let identity = vec![Space { len: 2, lo: 0, hi: 0xFFFF }];
     let (mut codespace, mut unicode_codes) = (identity.clone(), false);
+    let (mut encoding, mut identity_codes) = (None, false);
     if let Some(e) = fd.get("Encoding") {
         let r = file.resolve(e)?;
         match &r.obj().val {
             Val::Name(n) => {
                 let n = String::from_utf8_lossy(n);
                 unicode_codes = n.contains("UCS2") || n.contains("UTF16");
-                if !n.starts_with("Identity")
+                identity_codes = n.starts_with("Identity");
+                encoding = cjk::encoding(n.as_bytes());
+                if let Some(e) = encoding {
+                    codespace = e.codespace.iter().map(|&(len, lo, hi)| Space { len, lo, hi }).collect();
+                } else if !n.starts_with("Identity")
                     && !unicode_codes
                     && let Some(m) = &to_unicode
                     && !m.codespace.is_empty()
@@ -163,6 +208,7 @@ fn load_composite(file: &File, fd: &Dict, to_unicode: Option<CMap>) -> Result<Fo
     }
     let mut default_width = 1000.0;
     let mut widths = Vec::new();
+    let mut collection = encoding.map(|e| e.collection());
     let desc = match fd.get("DescendantFonts") {
         Some(d) => Some(file.resolve(d)?),
         None => None,
@@ -177,8 +223,16 @@ fn load_composite(file: &File, fd: &Dict, to_unicode: Option<CMap>) -> Result<Fo
         if let Some(w) = cd.get("W") {
             widths = cid_widths(file, w)?;
         }
+        // With Identity codes the CIDs are the font's own collection's.
+        if identity_codes
+            && let Some(info) = cd.get("CIDSystemInfo").map(|i| file.resolve(i)).transpose()?
+            && let Some(ordering) = info.obj().dict().and_then(|d| d.get("Ordering")).and_then(Obj::string)
+        {
+            collection = cjk::collection(ordering);
+        }
     }
-    Ok(Font { kind: Kind::Composite { codespace, unicode_codes, default_width, widths }, to_unicode, scale: 0.001 })
+    let kind = Kind::Composite { codespace, unicode_codes, default_width, widths, encoding, collection };
+    Ok(Font { kind, to_unicode, scale: 0.001, full: false })
 }
 
 /// A CID font's `/W`: `c [w1 w2 ...]` and `first last w`.

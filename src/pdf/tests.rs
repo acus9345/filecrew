@@ -344,11 +344,14 @@ fn what_is_refused_and_why() {
         (w("", "Tx"), "set x y z", "usage: set <field> <value>"),
         (w("", "Tx"), "clear", "usage: clear <field>"),
         (w("", "Tx"), "frobnicate x", "unknown verb 'frobnicate' for pdf"),
-        (w("", "Tx"), "replace p1 'text'", "PDF page text editing is not supported; only form fields"),
-        (w("", "Tx"), "sub * a b", "page text editing"),
-        (w("", "Tx"), "insert p1 'x'", "page text editing"),
-        (w("", "Tx"), "delete p1", "page text editing"),
-        (w("", "Tx"), "style p1 Title", "page text editing"),
+        (w("", "Tx"), "replace p1 'text'", "a PDF's page text changes only with sub pgN 'old' 'new'"),
+        (w("", "Tx"), "sub * a b", "its ref is a page or a line of one: pg1, pg2.l14"),
+        (w("", "Tx"), "sub pg1:pg2 a b", "its ref is a page or a line of one"),
+        (w("", "Tx"), "sub pg1 a", "usage: sub pgN 'old' 'new'"),
+        (w("", "Tx"), "sub pg9 a b", "no page pg9; this PDF has 1 page"),
+        (w("", "Tx"), "insert p1 'x'", "page text changes only with sub"),
+        (w("", "Tx"), "delete p1", "page text changes only with sub"),
+        (w("", "Tx"), "style p1 Title", "page text changes only with sub"),
     ] {
         let b = doc_of(&[(10, &dict)]);
         let got = fail(&b, op);
@@ -989,6 +992,29 @@ struct Pack {
     mangle_stm: Option<fn(&str) -> String>,
     /// Edits the entries before they are written; gets the number of the first object stream.
     slots: Option<fn(&mut Slots, u32)>,
+    /// Encrypt every stream with 40-bit RC4 (no user password); see [`RC4_TRAILER`].
+    rc4: bool,
+}
+
+/// The `/Encrypt` dictionary and `/ID` for [`Pack::rc4`]: the standard
+/// handler, revision 2, with an empty user password.
+fn rc4_trailer() -> String {
+    let hex = |b: &[u8]| b.iter().map(|c| format!("{c:02X}")).collect::<String>();
+    let mut u = crypt::PAD;
+    crypt::rc4(&rc4_key(), &mut u);
+    format!("/Encrypt<</Filter/Standard/V 1/R 2/O<{}>/U<{}>/P -4>>/ID[<0102><0102>]", hex(&[b'o'; 32]), hex(&u))
+}
+
+fn rc4_key() -> Vec<u8> {
+    use md5::{Digest, Md5};
+    let h = Md5::new().chain_update(crypt::PAD).chain_update([b'o'; 32]).chain_update((-4i32).to_le_bytes()).chain_update([1u8, 2]);
+    h.finalize()[..5].to_vec()
+}
+
+fn rc4_object(num: u32, data: &mut [u8]) {
+    use md5::{Digest, Md5};
+    let k = Md5::new().chain_update(rc4_key()).chain_update(&num.to_le_bytes()[..3]).chain_update([0u8, 0]).finalize();
+    crypt::rc4(&k[..10], data);
 }
 
 /// Runs of consecutive numbers, `[first, count]` each.
@@ -1014,7 +1040,15 @@ impl Doc<'_> {
         let (streams, packed): (Vec<_>, Vec<_>) = objs.iter().partition(|(_, body)| body.contains("\nstream\n"));
         for (n, body) in &streams {
             slots.insert(*n, xrow(1, b.len(), 0));
-            b.extend(format!("{n} 0 obj\n{body}\nendobj\n").bytes());
+            let at = body.find("\nstream\n").unwrap() + 8;
+            let end = body.rfind("\nendstream").unwrap();
+            let mut data = body.as_bytes()[at..end].to_vec();
+            if p.rc4 {
+                rc4_object(*n, &mut data);
+            }
+            b.extend(format!("{n} 0 obj\n{}", &body[..at]).bytes());
+            b.extend(&data);
+            b.extend(format!("{}\nendobj\n", &body[end..]).bytes());
         }
         let groups: Vec<Vec<&(u32, String)>> =
             if p.per_object { packed.iter().map(|o| vec![*o]).collect() } else { vec![packed.clone()] };
@@ -1032,7 +1066,10 @@ impl Doc<'_> {
             let first = head.len() + 1;
             let mut data = format!("{head}\n{body}").into_bytes();
             data.extend(vec![b' '; p.pad]);
-            let (filter, bytes) = if p.flate { ("/Filter/FlateDecode", zlib(&data)) } else { ("", data) };
+            let (filter, mut bytes) = if p.flate { ("/Filter/FlateDecode", zlib(&data)) } else { ("", data) };
+            if p.rc4 {
+                rc4_object(n, &mut bytes);
+            }
             slots.insert(n, xrow(1, b.len(), 0));
             for (i, o) in g.iter().enumerate() {
                 slots.insert(o.0, xrow(2, n as usize, i));
@@ -1670,8 +1707,11 @@ fn page_refs_zoom_and_continue() {
         assert!(e.contains("this PDF has 2 pages"), "{bad}: {e}");
     }
     assert!(zoom("pg1.l0", 4000).is_err());
-    // Page text is still not editable.
-    assert!(fail(&b, "sub pg1 'Hello' 'Bye'").contains("not supported"));
+    // Text one operator draws can be changed; text is not added or removed.
+    let (lines, out) = run(&b, "sub pg1 'Hello' 'Bye'").unwrap();
+    assert_eq!(lines, ["~ pg1.l2 \"Hello\" -> \"Bye\" (6.7 pt narrower)"]);
+    assert!(see(&out, "t.pdf", &SeeOpts::default()).unwrap().contains("\n  Bye there\n"));
+    assert!(fail(&b, "insert pg1 'x'").contains("page text changes only with sub"));
 }
 
 #[test]
@@ -1782,4 +1822,331 @@ fn review_fixes_bounds_and_lenience() {
     let got = see(&doc, "bomb.pdf", &SeeOpts { full: true, ..Default::default() }).unwrap();
     assert!(got.contains("in total"), "{}", &got[..got.len().min(600)]);
     assert!(t0.elapsed().as_secs() < 60, "{:?}", t0.elapsed());
+}
+
+/// CJK fonts with no /ToUnicode: an Identity-H font in a known character
+/// collection, and predefined legacy CMaps (Big5, GBK, Shift-JIS, UHC).
+#[test]
+fn cjk_fonts_without_a_unicode_map_are_read() {
+    let font = |ordering: &str| -> &'static str {
+        Box::leak(
+            format!(
+                "<</Type/Font/Subtype/CIDFontType0/BaseFont/X/CIDSystemInfo<</Registry(Adobe)/Ordering({ordering})/Supplement 0>>/DW 1000>>"
+            )
+            .into_boxed_str(),
+        )
+    };
+    let top = |enc: &str, desc: u32| -> &'static str {
+        Box::leak(format!("<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/{enc}/DescendantFonts[{desc} 0 R]>>").into_boxed_str())
+    };
+    // Adobe-CNS1 CID 595 is 一 and 596 is 乙 (the first Big5 hanzi, A440 and A441).
+    let content = "BT /F1 10 Tf 10 700 Td <02530254> Tj ET \
+                   BT /F2 10 Tf 10 680 Td <A4A4A4E5> Tj (A) Tj ET \
+                   BT /F3 10 Tf 10 660 Td <D6D0CEC4> Tj ET \
+                   BT /F4 10 Tf 10 640 Td <93FA967B> Tj ET \
+                   BT /F5 10 Tf 10 620 Td <C7D1B1DB> Tj ET \
+                   BT /F6 10 Tf 10 600 Td <02530254> Tj ET";
+    let doc = Doc {
+        page: "/Contents 20 0 R/Resources<</Font<</F1 30 0 R/F2 32 0 R/F3 34 0 R/F4 36 0 R/F5 38 0 R/F6 40 0 R>>>>",
+        objs: vec![
+            (20, Box::leak(stream("", content).into_boxed_str())),
+            (30, top("Identity-H", 31)),
+            (31, font("CNS1")),
+            (32, top("ETen-B5-H", 33)),
+            (33, font("CNS1")),
+            (34, top("GBK-EUC-H", 35)),
+            (35, font("GB1")),
+            (36, top("90ms-RKSJ-V", 37)),
+            (37, font("Japan1")),
+            (38, top("KSCms-UHC-H", 39)),
+            (39, font("Korea1")),
+            // Identity codes in a collection filecrew has no table for.
+            (40, top("Identity-H", 41)),
+            (41, font("Identity")),
+        ],
+        ..Default::default()
+    }
+    .build();
+    let got = see(&doc, "c.pdf", &SeeOpts::default()).unwrap();
+    assert_eq!(
+        got,
+        "c.pdf pdf 1 page, 0 form fields\n\
+         pg1 (2 characters without a Unicode map left out)\n\
+         \x20 一乙\n\
+         \x20 中文A\n\
+         \x20 中文\n\
+         \x20 日本\n\
+         \x20 한글"
+            .replace("\\x20", " ")
+    );
+}
+
+// ---------- changing page text ----------
+
+/// A page whose text is drawn every way `sub` has to handle. F1 is a
+/// Helvetica that is not embedded (the whole encoding can be typed); F2 is a
+/// composite font with a ToUnicode map (only what the page shows); F3 is an
+/// embedded one-byte font with no space character.
+fn retext_doc(content: &str) -> Doc<'static> {
+    let content: &'static str = Box::leak(stream("", content).into_boxed_str());
+    Doc {
+        page: "/Contents 20 0 R/Resources<</Font<</F1 5 0 R/F2 21 0 R/F3 24 0 R>>/XObject<</X1 28 0 R>>>>",
+        objs: vec![
+            (20, content),
+            (21, "<</Type/Font/Subtype/Type0/BaseFont/AAAAAA+X/Encoding/Identity-H/DescendantFonts[22 0 R]/ToUnicode 23 0 R>>"),
+            (22, "<</Type/Font/Subtype/CIDFontType2/BaseFont/AAAAAA+X/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 500>>"),
+            (23, Box::leak(stream("", "1 begincodespacerange <0000> <FFFF> endcodespacerange 6 beginbfchar <0001> <0048> <0002> <0069> <0003> <4E2D> <0004> <6587> <0005> <FB01> <0006> <006E> endbfchar").into_boxed_str())),
+            (24, "<</Type/Font/Subtype/TrueType/BaseFont/BBBBBB+Y/Encoding/WinAnsiEncoding/FirstChar 65/LastChar 122/Widths 25 0 R/FontDescriptor 26 0 R>>"),
+            (25, Box::leak(format!("[{}]", "600 ".repeat(58)).into_boxed_str())),
+            (26, "<</Type/FontDescriptor/FontName/BBBBBB+Y/Flags 32/FontFile2 27 0 R>>"),
+            (27, Box::leak(stream("", "x").into_boxed_str())),
+            (28, Box::leak(stream("/Type/XObject/Subtype/Form/BBox[0 0 200 200]/Resources<</Font<</F1 5 0 R>>>>", "BT /F1 9 Tf 20 20 Td (Stamped once) Tj ET").into_boxed_str())),
+        ],
+        ..Default::default()
+    }
+}
+
+const RETEXT: &str = "BT /F1 12 Tf 20 180 Td (Total: 100 (net)) Tj 0 -14 Td [(Dra) 10 (ft) -400 (copy)] TJ \
+                      0 -14 Td (Year) Tj ( 2025) Tj 0 -14 Td (same) Tj 60 0 Td (same) Tj ET \
+                      BT /F2 10 Tf 20 120 Td <0001000200030004> Tj 0 -14 Td <000500060002> Tj ET \
+                      BT /F3 10 Tf 20 90 Td [(One) -500 (Two)] TJ 0 -14 Td (Abc) Tj 0 -14 TD (Qed) ' ET \
+                      /X1 Do";
+
+fn page_lines(b: &[u8]) -> Vec<String> {
+    let opts = SeeOpts { full: true, ..Default::default() };
+    see(b, "t.pdf", &opts).unwrap().lines().filter_map(|l| l.strip_prefix("  ")).map(str::to_string).collect()
+}
+
+/// What the update appended, with its content streams unpacked.
+fn new_content(orig: &[u8], out: &[u8]) -> String {
+    let tail = &out[orig.len()..];
+    let at = tail.windows(7).position(|w| w == b"stream\n").expect("a new stream") + 7;
+    let end = tail.windows(10).position(|w| w == b"\nendstream").unwrap();
+    let mut d = flate2::read::ZlibDecoder::new(&tail[at..end]);
+    let mut s = Vec::new();
+    std::io::Read::read_to_end(&mut d, &mut s).unwrap();
+    String::from_utf8_lossy(&s).into_owned()
+}
+
+#[test]
+fn sub_changes_text_inside_one_show_operator() {
+    let b = retext_doc(RETEXT).build();
+    assert_eq!(
+        page_lines(&b),
+        ["Total: 100 (net)", "Draft copy", "Year 2025", "same same", "Hi中文", "fini", "One Two", "Abc", "Qed", "Stamped once"]
+    );
+    // A literal string: brackets are escaped again, any character of the
+    // encoding can be typed, the rest of the stream is byte for byte the same.
+    let (lines, out) = run(&b, "sub pg1 '100 (net)' '2,450.75 (gross)'").unwrap();
+    assert_eq!(lines[0], "~ pg1.l1 \"100 (net)\" -> \"2,450.75 (gross)\" (39.3 pt wider)");
+    assert!(lines[1].starts_with("· longer text can run into what follows it"), "{lines:?}");
+    assert_eq!(new_content(&b, &out), RETEXT.replace("(Total: 100 (net))", "(Total: 2,450.75 \\(gross\\))") + "\n");
+    assert_eq!(page_lines(&out)[0], "Total: 2,450.75 (gross)");
+    assert!(out.starts_with(&b));
+    assert!(appended(&b, &out).contains("/Contents  29 0 R"), "the page points at the new stream: {}", appended(&b, &out));
+
+    // Across the strings and the gap of a TJ array; the untouched items stay.
+    let (lines, out) = run(&b, "sub pg1 'raft co' 'RAFT of a co'").unwrap();
+    assert_eq!(lines[0], "~ pg1.l2 \"raft co\" -> \"RAFT of a co\" (35.9 pt wider)");
+    assert!(new_content(&b, &out).contains("[(DRAFT of a copy)] TJ"), "{}", new_content(&b, &out));
+    let (_, out) = run(&b, "sub pg1 'Dra' 'Cra'").unwrap();
+    assert!(new_content(&b, &out).contains("[(Cra) 10 (ft) -400 (copy)] TJ"));
+    assert_eq!(page_lines(&out)[1], "Craft copy");
+    // Text can be taken out.
+    let (_, out) = run(&b, "sub pg1 ' copy' ''").unwrap();
+    assert!(new_content(&b, &out).contains("[(Dra) 10 (ft)] TJ"));
+
+    // A composite font: two-byte codes, written as hex, and only the
+    // characters the page shows in that font.
+    let (lines, out) = run(&b, "sub pg1 '中文' '文中文'").unwrap();
+    assert_eq!(lines[0], "~ pg1.l5 \"中文\" -> \"文中文\" (5 pt wider)");
+    assert!(new_content(&b, &out).contains("<00010002000400030004> Tj"));
+    assert_eq!(page_lines(&out)[4], "Hi文中文");
+    let e = fail(&b, "sub pg1 '中文' '日本'");
+    assert!(e.contains("the font of this text has no '日', '本' on pg1; an embedded font holds only the characters the page already shows in it"), "{e}");
+    // A ligature is one glyph. Text next to it changes freely; changing half
+    // of it means writing the other half out, which needs that letter's glyph.
+    let (_, out) = run(&b, "sub pg1 'ni' 'n'").unwrap();
+    assert!(new_content(&b, &out).contains("<00050006> Tj"));
+    // Typed as its own character, the ligature is that glyph again.
+    let (_, out2) = run(&b, "sub pg1 'Hi' 'Hi\u{FB01}'").unwrap();
+    assert_eq!(page_lines(&out2)[4], "Hifi中文");
+    assert_eq!(page_lines(&out)[5], "fin");
+    let e = fail(&b, "sub pg1 'in' 'n'");
+    assert!(e.contains("has no 'f'"), "the f of the ligature has no glyph of its own: {e}");
+
+    // A font with no space character: a space is a gap. In an array it is
+    // as wide as the array's own; a plain string becomes an array.
+    let (_, out) = run(&b, "sub pg1 'One Two' 'Two One Two'").unwrap();
+    assert!(new_content(&b, &out).contains("[(Two) -500 (One) -500 (Two)] TJ"), "{}", new_content(&b, &out));
+    assert_eq!(page_lines(&out)[6], "Two One Two");
+    let (_, out) = run(&b, "sub pg1 'Abc' 'A bc'").unwrap();
+    assert!(new_content(&b, &out).contains("0 -14 Td [(A) -300 (bc)] TJ 0 -14 TD"), "{}", new_content(&b, &out));
+    assert_eq!(page_lines(&out)[7], "A bc");
+    let (_, out) = run(&b, "sub pg1 'Qed' 'Q e'").unwrap();
+    assert!(new_content(&b, &out).contains("T* [(Q) -300 (e)] TJ ET"), "{}", new_content(&b, &out));
+    assert_eq!(page_lines(&out)[8], "Q e");
+
+    // Several edits in one call, on different pieces; and a form field too.
+    let (lines, out) = run(&b, "sub pg1 2025 2026; sub pg1 Year Years; sub pg1.l4 'same same' 'x'").unwrap_or_else(|e| {
+        // 'same same' is two pieces: that one is refused, so try without it.
+        assert!(format!("{e:#}").contains("draws that line as 2 pieces (\"same\", \"same\")"), "{e:#}");
+        run(&b, "sub pg1 2025 2026; sub pg1 Year Years").unwrap()
+    });
+    assert_eq!(lines.len(), 2 + 1);
+    assert_eq!(page_lines(&out)[2], "Years 2026");
+}
+
+#[test]
+fn sub_says_why_it_can_not_find_or_change_text() {
+    let b = retext_doc(RETEXT).build();
+    for (ops, want) in [
+        ("sub pg1 'Year 2025' 'Year 2026'", "\"Year 2025\" is on pg1 line 3, but the file draws that line as 2 pieces (\"Year\", \" 2025\"); sub changes text inside one piece"),
+        ("sub pg1 same other", "\"same\" appears 2 times on pg1 line 4; include more of the text around it"),
+        ("sub pg1 e x", "appears 6 times on pg1 (lines 1, 3, 4, 7, 9); name the line, as in `sub pg1.l1 ...`"),
+        ("sub pg1 'Stamped' 'Signed'", "is on pg1 line 10, but in artwork the page places (a form XObject), which filecrew doesn't edit"),
+        ("sub pg1 'not there' x", "no match for \"not there\" on pg1"),
+        ("sub pg1.l2 'Total' x", "no match for \"Total\" on pg1 line 2"),
+        ("sub pg1 '  ' x", "sub needs some text to look for"),
+        ("sub pg1 Total 'a\\nb'", "page text can't hold a tab or line break"),
+        ("sub pg1 Total 'Tötal'; sub pg1 100 200", "ops 1 and 2 change the same piece of text on pg1"),
+        ("sub pg1 Hi 'Hi there'", "has no 't', 'h', 'e', 'r' on pg1"),
+    ] {
+        let got = fail(&b, ops);
+        assert!(got.contains(want), "`{ops}`\n  got: {got}\n want: {want}");
+    }
+    // A line ref picks one of several.
+    let (lines, out) = run(&b, "sub pg1.l3 e E").unwrap();
+    assert_eq!(lines, ["~ pg1.l3 \"e\" -> \"E\" (1.3 pt wider)", "· longer text can run into what follows it on its line: nothing else on the page is moved"]);
+    assert_eq!(page_lines(&out)[2], "YEar 2025");
+    // A space the font can't draw can't go into a `"` operator.
+    let b2 = retext_doc("BT /F3 10 Tf 20 90 Td 12 TL 0 0 (Abc) \" ET").build();
+    assert!(fail(&b2, "sub pg1 Abc 'A c'").contains("a space can't be added here"));
+    let (_, out) = run(&b2, "sub pg1 Abc cbA").unwrap();
+    assert_eq!(page_lines(&out), ["cbA"]);
+    // Signed and encrypted files are left alone.
+    let signed = Doc { acro: "/SigFlags 3", ..retext_doc(RETEXT) }.build();
+    assert!(fail(&signed, "sub pg1 Total Sum").contains("signed"));
+}
+
+#[test]
+fn sub_works_in_every_file_layout_and_with_fields() {
+    // Two content streams; the page object in an object stream; classic and stream cross-references; a second save.
+    let mut doc = retext_doc("BT /F1 12 Tf 20 180 Td (First part) Tj");
+    doc.page = "/Contents[20 0 R 29 0 R]/Resources<</Font<</F1 5 0 R>>>>";
+    doc.objs.push((29, Box::leak(stream("", "0 -14 Td (Second part) Tj ET").into_boxed_str())));
+    doc.top = "10 0 R";
+    doc.objs.push(T1);
+    for (name, b) in [("classic", doc.build())].into_iter().chain(layouts().into_iter().map(|(n, p)| (n, doc.build_stream(p)))) {
+        let (lines, out) = run(&b, "sub pg1 Second Third; set name Grace; sub pg1 First 'The first'").unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(lines[0], "~ f1 \"Grace\"", "{name}");
+        assert_eq!(lines[1], "~ pg1.l2 \"Second\" -> \"Third\" (13.4 pt narrower)", "{name}");
+        assert!(out.starts_with(&b), "{name}");
+        assert_eq!(page_lines(&out), ["The first part", "Third part"], "{name}");
+        assert_eq!(see_all(&out)[1], "f1 text name \"Grace\"", "{name}");
+        // And again on the result.
+        let (_, again) = run(&out, "sub pg1 Third Fourth").unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(page_lines(&again), ["The first part", "Fourth part"], "{name}");
+        assert!(again.starts_with(&out), "{name}");
+    }
+}
+
+#[test]
+fn sub_on_hostile_content_never_panics() {
+    let base = retext_doc(RETEXT).build();
+    let mut rng = Rng(0x5EED_1234);
+    for _ in 0..600 {
+        let mut b = base.clone();
+        for _ in 0..1 + rng.next() % 3 {
+            let i = (rng.next() % b.len() as u64) as usize;
+            b[i] = rng.next() as u8;
+        }
+        for ops in ["sub pg1 Total Sum", "sub pg1 'raft co' 'x y'", "sub pg1 '中' '文'", "sub pg1 One 'T w o'"] {
+            if let Ok(ops) = script::parse(ops) {
+                let _ = plan(&b, &ops);
+            }
+        }
+    }
+}
+
+/// Not a test: how much of real files' text `sub` can reach. Set
+/// FILECREW_SURVEY to a folder of PDFs; prints counts only, no names or text.
+#[test]
+#[ignore]
+fn survey_how_text_is_drawn() {
+    let Ok(dir) = std::env::var("FILECREW_SURVEY") else { return };
+    let mut files: Vec<_> = walk(std::path::Path::new(&dir));
+    files.sort();
+    let (mut all_words, mut all_whole) = (0usize, 0usize);
+    for (n, f) in files.iter().take(80).enumerate() {
+        let Ok(bytes) = std::fs::read(f) else { continue };
+        let Ok(file) = File::open(&bytes) else { continue };
+        let Ok(pages) = pages::pages(&file) else { continue };
+        let mut fonts = pages::FontCache::default();
+        let (mut words, mut whole, mut pieces) = (0usize, 0usize, 0usize);
+        for p in pages.iter().take(30) {
+            let Ok(c) = pages::content(&file, p, &mut fonts) else { continue };
+            pieces += c.pieces.len();
+            let mut by_line: HashMap<usize, Vec<String>> = HashMap::new();
+            for piece in &c.pieces {
+                let t: String = piece.glyphs.iter().filter_map(|g| g.text.clone()).collect();
+                by_line.entry(piece.line).or_default().push(t);
+            }
+            for (i, l) in c.text.lines.iter().enumerate() {
+                for w in l.split(' ').filter(|w| w.chars().count() > 1) {
+                    words += 1;
+                    if by_line.get(&(i + 1)).is_some_and(|ps| ps.iter().any(|p| p.contains(w))) {
+                        whole += 1;
+                    }
+                }
+            }
+        }
+        all_words += words;
+        all_whole += whole;
+        if words > 0 {
+            println!("#{n}: {words} words, {:.0}% inside one piece, {pieces} pieces", 100.0 * whole as f64 / words as f64);
+        }
+    }
+    println!("all: {all_words} words, {:.1}% inside one piece", 100.0 * all_whole as f64 / all_words.max(1) as f64);
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn an_encrypted_file_with_object_streams_is_read() {
+    // Objects inside an object stream are not encrypted one by one: the
+    // stream is. The cross-reference stream is never encrypted.
+    let trailer: &'static str = Box::leak(rc4_trailer().into_boxed_str());
+    let mut doc = retext_doc("BT /F1 12 Tf 20 180 Td (Kept secret) Tj ET");
+    doc.top = "10 0 R";
+    doc.objs.push(T1);
+    doc.trailer = trailer;
+    let plain = { let mut d = retext_doc("BT /F1 12 Tf 20 180 Td (Kept secret) Tj ET"); d.top = "10 0 R"; d.objs.push(T1); d.build_stream(Pack::default()) };
+    for (name, p) in layouts() {
+        let b = doc.build_stream(Pack { rc4: true, ..p });
+        assert!(!find_bytes(&b, b"Kept secret"), "{name}: the content stream is encrypted");
+        let got = see(&b, "t.pdf", &SeeOpts { full: true, ..Default::default() }).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let want = see(&plain, "t.pdf", &SeeOpts { full: true, ..Default::default() }).unwrap();
+        let mut lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.remove(1), "· encrypted, opens without a password: read only", "{name}");
+        assert_eq!(lines, want.lines().collect::<Vec<_>>(), "{name}");
+        assert_eq!(fail(&b, "set name x"), "this PDF is encrypted; filecrew reads it but can't edit it", "{name}");
+        assert_eq!(fail(&b, "sub pg1 Kept Held"), "this PDF is encrypted; filecrew reads it but can't edit it", "{name}");
+    }
+    // A wrong key (another /ID) means a password is needed.
+    let b = doc.build_stream(Pack { rc4: true, ..Default::default() });
+    let other = replace(&b, "/ID[<0102>", "/ID[<0103>");
+    assert_eq!(see(&other, "t.pdf", &SeeOpts::default()).unwrap_err().to_string(), "PDF needs a password to open; filecrew can't read it");
 }

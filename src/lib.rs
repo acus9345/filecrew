@@ -6,6 +6,7 @@
 
 pub mod docx;
 pub mod mcp;
+mod new;
 pub mod odf;
 pub mod odp;
 pub mod ods;
@@ -22,6 +23,8 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BUDGET: usize = 4000;
+
+pub use new::create as new_file;
 
 /// A file type filecrew knows about. Knowing a format is not the same as
 /// supporting it: `detect` only accepts the ones listed in [`SUPPORTED`], so
@@ -55,8 +58,12 @@ impl Format {
     }
 
     /// The format for an extension (no dot, any case), supported or not.
+    /// A macro-enabled extension ([`MACRO`]) gives its plain format.
     pub fn from_ext(ext: &str) -> Option<Format> {
-        Format::ALL.into_iter().find(|f| f.ext().eq_ignore_ascii_case(ext))
+        Format::ALL
+            .into_iter()
+            .find(|f| f.ext().eq_ignore_ascii_case(ext))
+            .or_else(|| MACRO.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, f)| *f))
     }
 
     /// True once the format is listed in [`SUPPORTED`].
@@ -76,8 +83,14 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("odt", "OpenDocument text: paragraphs, tables, images (read), text edits"),
     ("ods", "OpenDocument spreadsheets: sheets, cells, formulas, cell edits"),
     ("odp", "OpenDocument presentations: slides, shapes, tables, speaker notes, text edits"),
-    ("pdf", "PDF: page text (read only); forms: fill text, check boxes, radios and choices"),
+    ("pdf", "PDF: page text (read; changed in place with sub); forms: fill text, check boxes, radios and choices"),
 ];
+
+/// Macro-enabled Office files. Each is read and edited as its plain format:
+/// the package differs only in the main part's content type and the macro
+/// parts (`vbaProject.bin` and friends), which filecrew never reads, runs or
+/// changes.
+pub const MACRO: &[(&str, Format)] = &[("docm", Format::Docx), ("xlsm", Format::Xlsx), ("pptm", Format::Pptx)];
 
 /// `.docx, .xlsx`
 fn supported_list() -> String {
@@ -114,13 +127,25 @@ pub fn detect(path: &Path) -> Result<Format> {
         return if fmt.is_supported() { Ok(fmt) } else { Err(planned_error(&ext)) };
     }
     match ext.as_str() {
-        "pages" | "numbers" | "key" => Err(planned_error(&ext)),
-        "docm" | "xlsm" | "pptm" | "dotx" | "xltx" => bail!(
+        // Apple publishes no specification for these, and filecrew has no
+        // Pages, Numbers or Keynote to check that an edited file still opens.
+        "pages" | "numbers" | "key" => bail!(
+            ".{ext} (Apple Pages, Numbers and Keynote) is not supported: the format is not published, so an edit can't be checked. Export a .docx, .xlsx or .pptx copy from the app and use that"
+        ),
+        "dotx" | "dotm" | "xltx" | "xltm" | "potx" | "potm" | "ppsx" | "ppsm" => bail!(
             ".{ext} is not supported yet (only {} have round-trip tests)",
             supported_and()
         ),
         _ => bail!("unsupported file type '.{ext}'. Supported: {}", supported_list()),
     }
+}
+
+/// True when both paths have the same extension, ignoring case. A `.docm`
+/// saved as `.docx` (or the other way round) is a file Word refuses to open,
+/// because the extension no longer matches the main part's content type.
+fn same_ext(a: &Path, b: &Path) -> bool {
+    let ext = |p: &Path| p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ext(a) == ext(b)
 }
 
 pub struct SeeOpts {
@@ -211,9 +236,10 @@ pub fn run_do_full(path: &Path, script: &str, opts: &DoOpts) -> Result<String> {
 fn run_do_budget(path: &Path, script: &str, opts: &DoOpts, budget: usize) -> Result<String> {
     let fmt = detect(path)?;
     if let Some(out) = &opts.out
-        && detect(out)? != fmt {
-            bail!("--out must have the same file type as the input");
-        }
+        && (detect(out)? != fmt || !same_ext(path, out))
+    {
+        bail!("--out must have the same file type as the input");
+    }
     do_as(fmt, path, script, opts, budget)
 }
 
@@ -315,7 +341,7 @@ fn is_change(line: &str) -> bool {
 /// `saved`: the edits are already written. The marker then says so, because
 /// "(--full)" alone reads as "run it again with --full", which would apply
 /// an insert or a delete twice (see [`more_changes`]).
-fn fit_changes(lines: Vec<String>, budget: usize, closing: &str, saved: bool) -> Vec<String> {
+pub(crate) fn fit_changes(lines: Vec<String>, budget: usize, closing: &str, saved: bool) -> Vec<String> {
     let size = |l: &String| l.chars().count() + 1;
     let closing = closing.chars().count() + 1;
     if lines.iter().map(size).sum::<usize>() + closing <= budget {
@@ -346,7 +372,7 @@ fn fit_changes(lines: Vec<String>, budget: usize, closing: &str, saved: bool) ->
     out
 }
 
-fn display_name(path: &Path) -> String {
+pub(crate) fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
@@ -508,10 +534,10 @@ mod tests {
     fn refusals_name_what_is_supported() {
         let list = supported_list();
         for (name, want) in [
-            ("deck.key", format!(".key is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
-            ("a.pages", format!(".pages is planned but not supported yet: filecrew only lists a format once it has round-trip tests. Supported: {list}")),
-            ("a.docm", format!(".docm is not supported yet (only {} have round-trip tests)", supported_and())),
-            ("a.pptm", format!(".pptm is not supported yet (only {} have round-trip tests)", supported_and())),
+            ("deck.key", ".key (Apple Pages, Numbers and Keynote) is not supported: the format is not published, so an edit can't be checked. Export a .docx, .xlsx or .pptx copy from the app and use that".to_string()),
+            ("a.PAGES", ".pages (Apple Pages, Numbers and Keynote) is not supported: the format is not published, so an edit can't be checked. Export a .docx, .xlsx or .pptx copy from the app and use that".to_string()),
+            ("a.dotx", format!(".dotx is not supported yet (only {} have round-trip tests)", supported_and())),
+            ("a.ppsm", format!(".ppsm is not supported yet (only {} have round-trip tests)", supported_and())),
             ("a.txt", format!("unsupported file type '.txt'. Supported: {list}")),
             ("noext", format!("unsupported file type '.'. Supported: {list}")),
         ] {

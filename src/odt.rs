@@ -863,6 +863,21 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// A new paragraph in the named paragraph style: a `text:h` with the
+    /// style's outline level when it is a heading style, else a `text:p`.
+    fn styled_para_xml(&self, style: &str, text: &str) -> String {
+        let t = &self.ns.text;
+        let body = text_xml(t, text);
+        let name = crate::xml::esc_attr(style);
+        match self.styles.chain("paragraph", style).iter().find_map(|d| d.outline.clone()) {
+            Some(level) => format!(
+                "<{t}h {t}style-name=\"{name}\" {t}outline-level=\"{}\">{body}</{t}h>",
+                crate::xml::esc_attr(&level)
+            ),
+            None => format!("<{t}p {t}style-name=\"{name}\">{body}</{t}p>"),
+        }
+    }
+
     /// The style a new paragraph like `p` gets: `p`'s own, unless that is an
     /// automatic style that starts a page style or breaks the page (a copy
     /// would add a page break nobody asked for); then its named parent, or
@@ -1224,8 +1239,8 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                         _ => {}
                     }
                 }
-                if args.len() != 2 {
-                    bail!("{}: usage: insert [before|after] <ref> 'text'", ctx());
+                if args.len() != 2 && args.len() != 3 {
+                    bail!("{}: usage: insert [before|after] <ref> 'text' [Style]", ctx());
                 }
                 let t = text.resolve(&args[0].text).with_context(ctx)?;
                 let label = text.label(&t);
@@ -1245,7 +1260,16 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                     Target::Tbl { node } => (node, None),
                     _ => bail!("{}: insert goes before or after a paragraph or table", ctx()),
                 };
-                let mut xml = text.new_para_xml(like, &args[1].text);
+                // With a style named, the new paragraph is a plain one in that
+                // style (a heading for a heading style); without, it copies
+                // its neighbour.
+                let mut xml = match args.get(2) {
+                    Some(style) => {
+                        let id = find_style(&text.styles, &style.text).with_context(ctx)?;
+                        text.styled_para_xml(&id, &args[1].text)
+                    }
+                    None => text.new_para_xml(like, &args[1].text),
+                };
                 // Next to the first paragraph of a list item, the new one is
                 // a list item of its own.
                 let mut anchor = node;
