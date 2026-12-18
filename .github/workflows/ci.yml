@@ -20,4 +20,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo test --release --test perf
+      # One at a time: these tests compare timings, which other tests running alongside distort.
+      - run: cargo test --release --test perf -- --test-threads=1
