@@ -62,4 +62,4 @@ Refused for now, with a message: table header cells, cells inside a merged range
 3. PDF: `sub` across the pieces a line is drawn in; editing encrypted files.
 4. iWork (`.pages`, `.numbers`, `.key`) is dropped. The files are ZIP packages of `.iwa` parts: Snappy-compressed protobuf messages whose schemas Apple does not publish and changes between versions. Reading them means relying on reverse-engineered schemas, and there is no Pages, Numbers or Keynote on the machines filecrew is tested on to check that an edited file still opens, which is the gate every other format passed. The apps export `.docx`, `.xlsx` and `.pptx`, which filecrew edits.
 5. `see` diffs: a second `see` of the same file returns only what changed since the last read, as deskcrew does.
-6. CI runs on Windows, Linux and macOS; the Office and LibreOffice checks stay local, opt-in tests.
+6. CI runs on Windows, Linux and macOS (the timing tests on Windows and Linux only); the Office and LibreOffice checks stay local, opt-in tests.
