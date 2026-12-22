@@ -26,6 +26,28 @@ fn rebuild_without_changes_is_identical() {
     }
 }
 
+/// The fixtures are public. Excel stores the folder it saved a workbook in;
+/// `strip-path.py` takes it out, and no other path may slip in.
+#[test]
+fn fixtures_hold_no_path_from_the_machine_that_made_them() {
+    let mut packages = 0;
+    for f in std::fs::read_dir("tests/fixtures").unwrap() {
+        let path = f.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        if !bytes.starts_with(b"PK") {
+            continue;
+        }
+        packages += 1;
+        for e in common::entries(&bytes) {
+            let text = String::from_utf8_lossy(&e.data);
+            for bad in ["\\Users\\", "/Users/", "absPath"] {
+                assert!(!text.contains(bad), "{}: {} contains {bad}", path.display(), e.name);
+            }
+        }
+    }
+    assert!(packages >= 10, "only {packages} fixtures looked at");
+}
+
 #[test]
 fn unsupported_formats_are_refused() {
     // Keynote's format is not published, so it stays unsupported.

@@ -136,6 +136,9 @@ if ($Only -contains 'xlsx') {
         if (Test-Path $out) { Remove-Item $out }
         $wb.SaveAs($out, 51)
         $wb.Close($false)
+        # Excel stores the folder it saved to; the fixture is public.
+        & python (Join-Path $dir 'strip-path.py') $out
+        if ($LASTEXITCODE) { throw 'strip-path.py failed' }
     } finally { $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) }
 }
 

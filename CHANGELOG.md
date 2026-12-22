@@ -15,7 +15,7 @@
 
 - Apple iWork files (`.pages`, `.numbers`, `.key`) are refused as not supported, with the reason (the format is not published). The message used to say they were planned.
 - New dependencies: `md-5`, `sha2` and `aes`, for reading encrypted PDFs.
-- CI also runs on macOS.
+- CI: the macOS job runs on GitHub's Intel runner.
 
 ## 0.2.1 — 2026-12-16
 

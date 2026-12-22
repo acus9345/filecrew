@@ -26,6 +26,9 @@ try {
     $wb.Sheets.Item(1).Activate()
     $wb.SaveAs("$dir\book.xlsm", 52)     # xlOpenXMLWorkbookMacroEnabled
     $wb.Close($false); Write-Output "book.xlsm ($v, Excel 4 macro sheet)"
+    # Excel stores the folder it saved to; the fixture is public.
+    & python "$dir\strip-path.py" "$dir\book.xlsm"
+    if ($LASTEXITCODE) { throw 'strip-path.py failed' }
 } finally { $xl.Quit() }
 
 $ppt = New-Object -ComObject PowerPoint.Application
