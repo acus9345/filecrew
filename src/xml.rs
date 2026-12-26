@@ -188,16 +188,36 @@ impl<'a> Doc<'a> {
             return String::new();
         }
         let raw = std::str::from_utf8(&self.src[n.open_end..n.close_start]).unwrap_or("");
-        if let Some(inner) = raw
-            .strip_prefix("<![CDATA[")
-            .and_then(|r| r.strip_suffix("]]>"))
-        {
-            return inner.to_string();
-        }
-        quick_xml::escape::unescape(raw)
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| raw.to_string())
+        flatten_markup(raw)
     }
+}
+
+/// Text of a markup fragment with comments and processing instructions
+/// dropped and CDATA sections unwrapped.
+pub(crate) fn flatten_markup(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&unescape(&rest[..i]));
+        rest = &rest[i..];
+        if let Some(r) = rest.strip_prefix("<![CDATA[") {
+            let end = r.find("]]>").unwrap_or(r.len());
+            out.push_str(&r[..end]);
+            rest = r.get(end + 3..).unwrap_or("");
+        } else if let Some(r) = rest.strip_prefix("<!--") {
+            rest = r.find("-->").map_or("", |e| &r[e + 3..]);
+        } else if let Some(r) = rest.strip_prefix("<?") {
+            rest = r.find("?>").map_or("", |e| &r[e + 2..]);
+        } else {
+            break;
+        }
+    }
+    out.push_str(&unescape(rest));
+    out
+}
+
+fn unescape(s: &str) -> String {
+    quick_xml::escape::unescape(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
 }
 
 /// Most nodes [`Doc::parse`] reserves room for up front (about 250 MB).
@@ -516,6 +536,14 @@ mod tests {
         assert_eq!(a.attr("k"), Some("r\r\ns"));
         assert_eq!(a.attr("e"), Some("\t\n\r"));
         assert_eq!(&src[a.start..a.open_end], &src[..src.len() - b"<b/></a>".len()]);
+    }
+
+    #[test]
+    fn comments_and_cdata_in_text() {
+        let src = b"<a><b>x<!-- no -->y &amp; <![CDATA[<z> &amp;]]>!</b><b><![CDATA[p]]><![CDATA[q]]></b></a>";
+        let d = Doc::parse(src).unwrap();
+        let t: Vec<String> = d.children(d.root).map(|c| d.text(c)).collect();
+        assert_eq!(t, ["xy & <z> &amp;!", "pq"]);
     }
 
     #[test]

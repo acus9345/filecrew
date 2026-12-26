@@ -101,22 +101,32 @@ impl Package {
         if self.has(name) { self.read(name).map(Some) } else { Ok(None) }
     }
 
+    /// The name entry `name` has in the ZIP, which can differ from the
+    /// relationship target in case (see [`Package::index`]).
+    fn stored_name(&self, name: &str) -> Result<String> {
+        let i = self.index(name).with_context(|| format!("package has no part {name}"))?;
+        Ok(self.zip.name_for_index(i).transpose()?.map_or_else(|| name.to_string(), |n| n.to_string()))
+    }
+
     /// Build the new package bytes: original entry order, raw copies for
     /// everything not in `changes`. The result is reopened and every
     /// replaced entry decompressed before it is returned.
     pub fn rebuild(&self, changes: &Changes) -> Result<Vec<u8>> {
         let mut zip = self.zip.clone();
+        let replaced: BTreeMap<String, &[u8]> =
+            changes.replaced.iter().map(|(n, d)| Ok((self.stored_name(n)?, d.as_slice()))).collect::<Result<_>>()?;
+        let removed: BTreeSet<String> = changes.removed.iter().map(|n| self.stored_name(n)).collect::<Result<_>>()?;
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::with_capacity(self.len + 4096)));
         let mut kept = 0;
         for i in 0..zip.len() {
             let f = zip.by_index_raw(i)?;
             let name = f.name()?.to_string();
-            if changes.removed.contains(&name) {
+            if removed.contains(&name) {
                 continue;
             }
             kept += 1;
-            match changes.replaced.get(&name) {
-                Some(data) => {
+            match replaced.get(&name) {
+                Some(&data) => {
                     let mut opts = SimpleFileOptions::default()
                         .compression_method(match f.compression() {
                             zip::CompressionMethod::Stored => zip::CompressionMethod::Stored,
@@ -134,17 +144,17 @@ impl Package {
             }
         }
         let out = w.finish()?.into_inner();
-        verify(&out, kept, changes)?;
+        verify(&out, kept, &replaced)?;
         Ok(out)
     }
 }
 
-fn verify(bytes: &[u8], entries: usize, changes: &Changes) -> Result<()> {
+fn verify(bytes: &[u8], entries: usize, replaced: &BTreeMap<String, &[u8]>) -> Result<()> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).context("internal error: rebuilt ZIP is invalid")?;
     if zip.len() != entries {
         bail!("internal error: rebuilt ZIP has {} entries, expected {entries}", zip.len());
     }
-    for (name, data) in &changes.replaced {
+    for (name, data) in replaced {
         let mut f = zip.by_name(name)?;
         let mut got = Vec::with_capacity(data.len());
         f.read_to_end(&mut got)

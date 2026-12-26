@@ -54,7 +54,7 @@ As an MCP server: `claude mcp add filecrew -- filecrew mcp`. It has three tools:
 | `p3` | 3rd body paragraph (docx, odt). `see FILE p3` also lists its runs with formatting: `"12%"[b]` |
 | `t1`, `t1.r2.c3`, `t1.r2.c3.p2` | table, cell, paragraph in a cell (docx, odt) |
 | `img1` | image: name, alt text, size (read only) (docx, odt) |
-| `s1`, `Sales` | sheet (xlsx, ods) |
+| `s1`, `Sales` | sheet (xlsx, ods). `s2` is the second sheet; for a sheet named "S2" write `S2!B3` |
 | `s1.B3`, `Sales!B3`, `s1.A1:D20` | cell or range (xlsx, ods). `see FILE s1.B3` shows the formula, raw value and number format |
 | `sl2` | slide, in presentation order (pptx, odp) |
 | `sl2.sh3`, `sl2.sh5.sh1` | shape, or a shape inside a group (pptx, odp) |
@@ -86,7 +86,7 @@ A `do` reply is kept within 4,000 characters, like `see`. Change lines (`~`, `+`
 
 | Op | Does |
 | --- | --- |
-| `set s1.B3 42` | number. Also `=SUM(B1:B2)`, `'text'`, `TRUE`, and `41%` or `2025-11-30` in a cell formatted for them (see below) |
+| `set s1.B3 42` | number. Also a formula as you would type it (`=IF(A1="x", 1, 2)`; it runs to the end of the op, with `,` between arguments), `'text'`, `TRUE`, and `41%` or `2025-11-30` in a cell formatted for them (see below) |
 | `clear s1.B3` | clear the value, keep the cell's style |
  
 New text goes in as an inline string, so `sharedStrings.xml` isn't touched. When a workbook has formulas, an edit sets Excel to recalculate on open, and overwriting a formula removes `calcChain.xml`, which Excel rebuilds. Until it is opened, the formula results `see` shows are the ones cached before the edit, so in a workbook set to recalculate on open each is marked `?` (`=SUM(B2:C2)→2500?`) and a line under the header says `? = result from before the last edit; recalculated when opened`.
@@ -182,7 +182,7 @@ On a 100,000-row xlsx, `see` takes about 0.95 s and 500 `set`s about 0.83 s. On 
 filecrew refuses most of these with a message rather than risk the file:
 
 - docx: headers, footers, footnotes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a comment anchor or ends a section.
-- xlsx: table header cells, cells inside a merged range other than its top-left cell, array formulas, and the cell holding a shared formula (other cells of a filled-down formula are fine); inserting rows or columns.
+- xlsx: table header cells, cells inside a merged range other than its top-left cell, array formulas and data tables, and the cell holding a shared formula (other cells of a filled-down formula are fine); inserting rows or columns.
 - odt: headers, footers, notes and comments (kept, but not editable); images (read only); deleting a paragraph that holds a note or an annotation anchor; table cells that are repeated in the file (one edit would change every copy).
 - ods: merged cells other than their top-left cell, matrix formulas, and whole-column or whole-row references.
 - odp: the same as pptx (slides can't be added, deleted, reordered or duplicated; masters and layouts, pictures, charts, objects and groups themselves are read only; a text shape that an animation targets isn't deleted; a paragraph holding a field isn't replaced; `style`), plus covered and repeated table cells, and `.fodp` (flat) and `.otp` (template) files.

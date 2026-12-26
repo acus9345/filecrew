@@ -14,7 +14,7 @@
 use crate::odf::{self, DataKind, DataStyle, Ns, Styles, child, copy_retagged, is, open_tag, retag};
 use crate::pkg::{Changes, Package};
 use crate::script::{Arg, Op};
-use crate::text::{Range, addr, days_in_month, parse_cell, parse_range, show_str};
+use crate::text::{Range, addr, check_formula, days_in_month, parse_cell, parse_range, show_str};
 use crate::xml::{Doc, Patch, esc_text};
 use crate::{Lines, Plan, SeeOpts, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
@@ -428,13 +428,24 @@ impl<'a> Book<'a> {
             return Ok(i);
         }
         if let Some(n) = num(&l, "s") {
-            if n >= 1 && n <= self.sheets.len() {
-                return Ok(n - 1);
-            }
-            bail!("no s{n} ({})", plural(self.sheets.len(), "sheet"));
+            return self.nth_sheet(n).with_context(|| format!("no s{n} ({})", plural(self.sheets.len(), "sheet")));
         }
         let names: Vec<&str> = self.sheets.iter().map(|s| s.name.as_str()).collect();
         bail!("no sheet '{name}'; sheets: {}", names.join(", "))
+    }
+
+    /// The sheet `see` prints as `s<n>`.
+    fn nth_sheet(&self, n: usize) -> Option<usize> {
+        (1..=self.sheets.len()).contains(&n).then(|| n - 1)
+    }
+
+    /// `s2` as printed by `see`: the second sheet, even when another sheet is
+    /// named "S2" (`S2!A1` means that one). Past the last sheet, a name.
+    fn printed_sheet(&self, r: &str) -> Result<usize> {
+        match num(&r.to_ascii_lowercase(), "s").and_then(|n| self.nth_sheet(n)) {
+            Some(i) => Ok(i),
+            None => self.sheet_index(r),
+        }
     }
 
     /// `s1`, `s1.B3`, `s1.A1:C9`, `Sales!B3`, `B3` (one-sheet books).
@@ -445,10 +456,10 @@ impl<'a> Book<'a> {
             return Ok((self.sheet_index(sheet.trim_matches('\''))?, Some(parse_range(cells)?)));
         }
         if let Some((head, cells)) = r.split_once('.').filter(|(h, _)| is_sheet(h)) {
-            return Ok((self.sheet_index(head)?, Some(parse_range(cells)?)));
+            return Ok((self.printed_sheet(head)?, Some(parse_range(cells)?)));
         }
         if is_sheet(r) {
-            return Ok((self.sheet_index(r)?, None));
+            return Ok((self.printed_sheet(r)?, None));
         }
         if let Ok(range) = parse_range(r) {
             if self.sheets.len() == 1 {
@@ -935,6 +946,7 @@ fn parse_value(a: &Arg) -> Result<NewVal> {
         if f.trim().is_empty() {
             bail!("empty formula");
         }
+        check_formula(f)?;
         return Ok(NewVal::Formula(f.to_string()));
     }
     if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {

@@ -7,7 +7,7 @@
 
 use crate::pkg::{self, Changes, Package};
 use crate::script::{Arg, Op};
-use crate::text::{Range, addr, col_name, days_in_month, parse_cell, parse_range, show_str};
+use crate::text::{Range, addr, check_formula, col_name, days_in_month, parse_cell, parse_range, show_str};
 use crate::xml::{Doc, Patch, esc_attr, esc_text};
 use crate::{Lines, Plan, SeeOpts, check_text, num, plural, q};
 use anyhow::{Context, Result, bail};
@@ -99,7 +99,7 @@ impl Book {
                         _ => {} // rPh: phonetic hints, not cell text
                     }
                 }
-                sst.push(s);
+                sst.push(unesc_xstring(s));
             }
         }
         let mut fmts = Vec::new();
@@ -136,13 +136,24 @@ impl Book {
             return Ok(i);
         }
         if let Some(n) = num(&l, "s") {
-            if n >= 1 && n <= self.sheets.len() {
-                return Ok(n - 1);
-            }
-            bail!("no s{n} ({})", plural(self.sheets.len(), "sheet"));
+            return self.nth_sheet(n).with_context(|| format!("no s{n} ({})", plural(self.sheets.len(), "sheet")));
         }
         let names: Vec<&str> = self.sheets.iter().map(|s| s.name.as_str()).collect();
         bail!("no sheet '{name}'; sheets: {}", names.join(", "))
+    }
+
+    /// The sheet `see` prints as `s<n>`.
+    fn nth_sheet(&self, n: usize) -> Option<usize> {
+        (1..=self.sheets.len()).contains(&n).then(|| n - 1)
+    }
+
+    /// `s2` as printed by `see`: the second sheet, even when another sheet is
+    /// named "S2" (`S2!A1` means that one). Past the last sheet, a name.
+    fn printed_sheet(&self, r: &str) -> Result<usize> {
+        match num(&r.to_ascii_lowercase(), "s").and_then(|n| self.nth_sheet(n)) {
+            Some(i) => Ok(i),
+            None => self.sheet_index(r),
+        }
     }
 
     /// `s1`, `s1.B3`, `s1.A1:C9`, `Sales!B3`, `B3` (one-sheet books).
@@ -153,10 +164,10 @@ impl Book {
             return Ok((self.sheet_index(sheet.trim_matches('\''))?, Some(parse_range(cells)?)));
         }
         if let Some((head, cells)) = r.split_once('.').filter(|(h, _)| is_sheet(h)) {
-            return Ok((self.sheet_index(head)?, Some(parse_range(cells)?)));
+            return Ok((self.printed_sheet(head)?, Some(parse_range(cells)?)));
         }
         if is_sheet(r) {
-            return Ok((self.sheet_index(r)?, None));
+            return Ok((self.printed_sheet(r)?, None));
         }
         if let Ok(range) = parse_range(r) {
             if self.sheets.len() == 1 {
@@ -229,7 +240,50 @@ fn classify(code: &str) -> Fmt {
     Fmt::Other(code.to_string())
 }
 
-// ---------- cell addresses ----------
+// ---------- cell text ----------
+
+/// The character code of a leading `_xHHHH_`, Excel's way to store a
+/// character XML can't hold (`_x000D_` is a carriage return).
+fn xstring_code(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix("_x")?.get(..4)?;
+    let ok = hex.bytes().all(|b| b.is_ascii_hexdigit()) && s.as_bytes().get(6) == Some(&b'_');
+    ok.then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// Stored cell text → what Excel shows.
+fn unesc_xstring(s: String) -> String {
+    if !s.contains("_x") {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(c) = rest.chars().next() {
+        match xstring_code(rest).and_then(char::from_u32) {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[7..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// Cell text → stored text: a literal `_x0041_` would be read as `A`, so its
+/// underscore is escaped, as Excel does.
+fn esc_xstring(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c == '_' && xstring_code(&s[i..]).is_some() {
+            out.push_str("_x005F");
+        }
+        out.push(c);
+    }
+    out
+}
 
 // ---------- dates ----------
 
@@ -314,6 +368,30 @@ fn iso_to_serial(s: &str, d1904: bool) -> Option<f64> {
 
 // ---------- shared formulas ----------
 
+/// A whole-column or whole-row range (`A:C`, `$1:3`) at `i`, shifted by
+/// (dr, dc), as (end, text).
+fn shift_line_range(b: &[char], i: usize, dr: i64, dc: i64) -> Option<(usize, String)> {
+    let part = |i: usize| -> Option<(usize, bool, String)> {
+        let abs = b.get(i) == Some(&'$');
+        let from = i + usize::from(abs);
+        let col = b.get(from)?.is_ascii_alphabetic();
+        let same = |c: &&char| if col { c.is_ascii_alphabetic() } else { c.is_ascii_digit() };
+        let word: String = b[from..].iter().take_while(same).collect();
+        let n = if col { parse_cell(&format!("{word}1"))?.1 } else { parse_cell(&format!("A{word}"))?.0 };
+        let shifted = i64::from(n) + if abs { 0 } else if col { dc } else { dr };
+        let n = u32::try_from(shifted).ok().filter(|&n| n > 0)?;
+        let name = if col { col_name(n) } else { n.to_string() };
+        Some((from + word.len(), col, format!("{}{name}", if abs { "$" } else { "" })))
+    };
+    let (mid, col, first) = part(i)?;
+    if b.get(mid) != Some(&':') {
+        return None;
+    }
+    let (end, col2, last) = part(mid + 1)?;
+    let more = b.get(end).is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '(' | '!'));
+    (col == col2 && !more).then(|| (end, format!("{first}:{last}")))
+}
+
 /// Shift relative refs in `f` by (dr, dc), for shared-formula children.
 fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
     let b: Vec<char> = f.chars().collect();
@@ -333,7 +411,33 @@ fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
             }
             continue;
         }
+        if c == '[' {
+            // `Table1[Q1]`, `[1]Sheet1!A1`: names and indexes, not cells.
+            let mut depth = 0;
+            while i < b.len() {
+                out.push(b[i]);
+                match b[i] {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '\'' if i + 1 < b.len() => {
+                        i += 1;
+                        out.push(b[i]);
+                    }
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            continue;
+        }
         let prev_ok = i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_' || b[i - 1] == '.');
+        if prev_ok && let Some((end, r)) = shift_line_range(&b, i, dr, dc) {
+            out.push_str(&r);
+            i = end;
+            continue;
+        }
         if prev_ok && (c == '$' || c.is_ascii_alphabetic()) {
             let mut j = i;
             let abs_c = b[j] == '$';
@@ -419,7 +523,8 @@ struct Sheet<'a> {
     shared: HashMap<String, usize>,
     /// Ranges of shared formulas with more than one cell, keyed by master.
     shared_masters: HashMap<(u32, u32), Range>,
-    arrays: Vec<Range>,
+    /// Array formulas and what-if data tables, whose cells change together.
+    arrays: Vec<(Range, &'static str)>,
     dimension: Option<usize>,
     merged: Vec<Range>,
     cols: Vec<(u32, u32, Option<String>)>,
@@ -459,7 +564,8 @@ impl<'a> Sheet<'a> {
                                     shared_masters.insert((row, col), g);
                                 }
                             }
-                            Some("array") => arrays.extend(range),
+                            Some("array") => arrays.extend(range.map(|g| (g, "array formula"))),
+                            Some("dataTable") => arrays.extend(range.map(|g| (g, "data table"))),
                             _ => {}
                         }
                     }
@@ -563,7 +669,7 @@ impl<'a> Sheet<'a> {
                 .filter(|&d| self.doc.node(d).local() == "t")
                 .map(|d| self.doc.text(d))
                 .collect();
-            return Some(show_str(&s, grid));
+            return Some(show_str(&unesc_xstring(s), grid));
         }
         let v = self.doc.text(self.c(cell, "v")?);
         Some(match t {
@@ -571,7 +677,7 @@ impl<'a> Sheet<'a> {
                 v.trim().parse::<usize>().ok().and_then(|i| book.sst.get(i)).map(String::as_str).unwrap_or(""),
                 grid,
             ),
-            "str" => show_str(&v, grid),
+            "str" => show_str(&unesc_xstring(v), grid),
             "b" => if v.trim() == "1" { "TRUE".into() } else { "FALSE".into() },
             "e" => v,
             _ => show_num(&v, book.fmt(n.attr_exact("s")), book.date1904),
@@ -816,6 +922,7 @@ fn parse_value(a: &Arg, d1904: bool) -> Result<NewVal> {
         if f.trim().is_empty() {
             bail!("empty formula");
         }
+        check_formula(f)?;
         return Ok(NewVal::Formula(f.to_string()));
     }
     if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {
@@ -1013,7 +1120,18 @@ fn sheet_patches(sheet: &Sheet, book: &Book, si: usize, changes: &[&Change]) -> 
                 }
                 edit.took.push(took(si, ch, *from));
             }
-            edit.patches.push(Patch::replace(n, cell_xml(x, &a, &keep, &ch.val), ch.op));
+            let mut xml = cell_xml(x, &a, &keep, &ch.val);
+            // A cell may leave out its `r` and is then placed by the cell before
+            // it, so a cleared cell must stay when a cell after it does that.
+            let placed_by_it = || {
+                rowmap.get(&ch.row).is_some_and(|row| {
+                    sheet.cells[row.cells.clone()].iter().any(|c| c.col > ch.col && sheet.doc.node(c.node).attr_exact("r").is_none())
+                })
+            };
+            if xml.is_empty() && placed_by_it() {
+                xml = format!("<{x}c r=\"{a}\"/>");
+            }
+            edit.patches.push(Patch::replace(n, xml, ch.op));
             edit.lines.push((ch.op, change_line(book, &label, &ch.val, style, had)));
         } else {
             if matches!(ch.val, NewVal::Clear) {
@@ -1098,8 +1216,8 @@ fn took(si: usize, ch: &Change, from_row: u32) -> crate::Took {
 }
 
 fn validate(sheet: &Sheet, r: u32, c: u32, label: &str) -> Result<()> {
-    if let Some(g) = sheet.arrays.iter().find(|g| g.contains(r, c)) {
-        bail!("{label} is part of array formula {}; editing array formulas isn't supported yet", g.show());
+    if let Some((g, what)) = sheet.arrays.iter().find(|(g, _)| g.contains(r, c)) {
+        bail!("{label} is part of {what} {}; editing {what}s isn't supported yet", g.show());
     }
     if let Some(g) = sheet.shared_masters.get(&(r, c)) {
         bail!(
@@ -1141,7 +1259,7 @@ fn cell_xml(x: &str, a: &str, keep: &[(String, String)], v: &NewVal) -> String {
         NewVal::Bool(b) => format!("<{x}c {attrs} t=\"b\"><{x}v>{}</{x}v></{x}c>", u8::from(*b)),
         NewVal::Str(s) => format!(
             "<{x}c {attrs} t=\"inlineStr\"><{x}is><{x}t xml:space=\"preserve\">{}</{x}t></{x}is></{x}c>",
-            esc_text(s)
+            esc_text(&esc_xstring(s))
         ),
         NewVal::Formula(f) => format!("<{x}c {attrs}><{x}f>{}</{x}f></{x}c>", esc_text(f)),
         // A styled empty cell keeps its formatting; an unstyled one goes away.
@@ -1258,7 +1376,7 @@ fn drop_part(pkg: &Package, owner: &str, part: &str, kind: &str, out: &mut Chang
     out.replaced.insert(rels_path, rels);
     let ct = "[Content_Types].xml";
     let name = format!("/{part}");
-    let types = remove_where(&pkg.read(ct)?, "Override", |n| n.attr("PartName") == Some(name.as_str()))?;
+    let types = remove_where(&pkg.read(ct)?, "Override", |n| n.attr("PartName").is_some_and(|p| p.eq_ignore_ascii_case(&name)))?;
     out.replaced.insert(ct.to_string(), types);
     Ok(())
 }
@@ -1305,6 +1423,25 @@ mod tests {
         assert_eq!(shift_formula("$A$1+A1", 2, 1), "$A$1+B3");
         assert_eq!(shift_formula("LOG10(A1)&\"B2\"", 1, 0), "LOG10(A2)&\"B2\"");
         assert_eq!(shift_formula("'My Sheet'!A1*Sheet2!B$2", 1, 1), "'My Sheet'!B2*Sheet2!C$2");
+    }
+
+    #[test]
+    fn shifts_whole_columns_and_rows_but_not_table_columns() {
+        assert_eq!(shift_formula("SUM(A:A)+SUM($A:B)+Data!C:C", 1, 1), "SUM(B:B)+SUM($A:C)+Data!D:D");
+        assert_eq!(shift_formula("SUM(3:3)+SUM(3:$4)", 1, 1), "SUM(4:4)+SUM(4:$4)");
+        assert_eq!(shift_formula("SUM(T[Q1])+T[[#Totals],[Q2]]+[1]Data!A1", 1, 0), "SUM(T[Q1])+T[[#Totals],[Q2]]+[1]Data!A2");
+        assert_eq!(shift_formula("IF(A1>1,A1:B2,12)", 1, 0), "IF(A2>1,A2:B3,12)");
+    }
+
+    #[test]
+    fn hex_escapes_in_cell_text() {
+        assert_eq!(unesc_xstring("a_x000D_b".into()), "a\rb");
+        assert_eq!(unesc_xstring("_x005F_x0041_".into()), "_x0041_");
+        for s in ["_x0041_b", "a_x000D_", "_x_x0041_", "_x005F_", "é_x00e9_", "_x12_", "_xZZZZ_", "plain"] {
+            assert_eq!(unesc_xstring(esc_xstring(s)), s, "{s}");
+        }
+        assert_eq!(esc_xstring("_x0041_b"), "_x005F_x0041_b");
+        assert_eq!(esc_xstring("my_xray_file"), "my_xray_file");
     }
 
     #[test]

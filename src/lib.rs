@@ -392,6 +392,7 @@ pub fn q(s: &str, max: usize) -> String {
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
+            '\r' => o.push_str("\\r"),
             c => o.push(c),
         }
     }

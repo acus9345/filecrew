@@ -1294,3 +1294,18 @@ fn spike_libreoffice_keeps_stale_caches() {
     // With the stored results dropped, everything is right.
     assert!(fixed_out.contains("E2 =D2/SUM($D$2:$D$5) = 35.6%"), "{fixed_out}");
 }
+
+#[test]
+fn ods_a_printed_sheet_ref_wins_over_a_sheet_of_that_name() {
+    let body = ["Summary", "S1", "S2"].iter().map(|n| sheet_with(n, &[("1", None)])).collect::<String>();
+    let (_d, path) = synth("names.ods", MIME_SHEET, &body, "");
+    assert!(run(&path, "set s2.A1 20").starts_with("~ s2.A1 20"));
+    assert!(run(&path, "set S2!A1 30").starts_with("~ s3.A1 30"));
+}
+
+#[test]
+fn ods_formulas_keep_their_quotes_and_spaces() {
+    let e = edit(ODS, "set s1.A9 =IF(A2=\"North\", 'Data'!B2, \"a;b\")");
+    let xml = String::from_utf8(Edited::part(&e.after, CONTENT).data.clone()).unwrap();
+    assert!(xml.contains("table:formula=\"of:=IF([.A2]=&quot;North&quot;; [$Data.B2]; &quot;a;b&quot;)\""), "{}", e.reply);
+}

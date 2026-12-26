@@ -778,6 +778,36 @@ fn load_styles(pkg: &Package, part: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// What a batch inserted next to and deleted from the paragraphs of the body
+/// and of each cell. One delete is checked on its own
+/// ([`Word::check_delete_para`]); several can still empty a cell together, and
+/// Word calls a file with an empty cell corrupt.
+#[derive(Default)]
+struct Emptied {
+    /// Container → blocks deleted from it, and the last op that did so.
+    deleted: HashMap<usize, (HashSet<usize>, usize)>,
+    /// Containers that got a new paragraph.
+    filled: HashSet<usize>,
+}
+
+impl Emptied {
+    fn check(&self, word: &Word, ops: &[Op]) -> Result<()> {
+        let mut hit: Vec<(usize, usize)> = self
+            .deleted
+            .iter()
+            .filter(|(c, (gone, _))| {
+                !self.filled.contains(c)
+                    && !word.blocks_in(**c).iter().any(|b| matches!(b, Block::P(p) if !gone.contains(p)))
+            })
+            .map(|(c, (_, op))| (*op, *c))
+            .collect();
+        hit.sort();
+        let Some(&(op, c)) = hit.first() else { return Ok(()) };
+        let place = word.label_of(c).unwrap_or("the document");
+        bail!("op {} `{}`: this batch deletes every paragraph of {place}; Word needs one. Empty the last one with replace <ref> ''", op + 1, ops[op].source)
+    }
+}
+
 fn find_style(styles: &[(String, String)], want: &str) -> Result<String> {
     if let Some(id) = text::find_style(styles, want) {
         return Ok(id);
@@ -812,6 +842,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     // Earliest body block an insert/delete touched: (block index, its ref).
     let mut shifted: Option<(usize, String)> = None;
     let mut styles: Option<Vec<(String, String)>> = None;
+    let mut emptied = Emptied::default();
 
     for (i, op) in ops.iter().enumerate() {
         let ctx = || format!("op {} `{}`", i + 1, op.source);
@@ -915,8 +946,14 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                 let label = word.label(&t);
                 check_text(&args[1].text).with_context(ctx)?;
                 let (node, like) = match t {
-                    Target::P { node, .. } => (node, Some(node)),
-                    Target::Tbl { node } => (node, None),
+                    Target::P { node, container } => {
+                        emptied.filled.insert(container);
+                        (node, Some(node))
+                    }
+                    Target::Tbl { node } => {
+                        emptied.filled.insert(word.body);
+                        (node, None)
+                    }
                     _ => bail!("{}: insert goes before or after a paragraph or table", ctx()),
                 };
                 // With a style named, the new paragraph is a plain one in that
@@ -945,6 +982,9 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                 let node = match t {
                     Target::P { node, container } => {
                         word.check_delete_para(node, container, &label).with_context(ctx)?;
+                        let (gone, last) = emptied.deleted.entry(container).or_default();
+                        gone.insert(node);
+                        *last = i;
                         node
                     }
                     Target::Tbl { node } => node,
@@ -973,6 +1013,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     if patches.is_empty() {
         return Ok(Plan { lines, changes: Changes::default() });
     }
+    emptied.check(&word, ops)?;
     let (new, at) = crate::xml::apply_at(&bytes, &patches)?;
     let after = Word::new(&new).context("internal error: edited document.xml doesn't parse")?;
     for (line, pi, text) in inserted {

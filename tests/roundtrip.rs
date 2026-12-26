@@ -558,3 +558,140 @@ fn office_opens_edited_files() {
     assert!(text.contains("comments=1 footnotes=1"), "{text}");
     assert!(text.contains("D2 =SUM(B2:C2) = 2550"), "Excel did not recalc: {text}");
 }
+/// A workbook whose sheets are `(name, rows XML)`, built from the blank one.
+/// Sheet 2 is stored in `Sheet2.xml` though its relationship says `sheet2.xml`.
+fn xlsx_of(sheets: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+    let blank = std::fs::read("src/blank/blank.xlsx").unwrap();
+    let mut sheet = String::new();
+    common::stress::rezip(
+        &blank,
+        |name, data| {
+            if name == "xl/worksheets/sheet1.xml" {
+                sheet = String::from_utf8(data.clone()).unwrap();
+            }
+            data
+        },
+        Vec::new(),
+    );
+    let part = |rows: &str| sheet.replacen("<sheetData/>", &format!("<sheetData>{rows}</sheetData>"), 1);
+    let each = |f: &dyn Fn(usize, &str) -> String| -> String { sheets.iter().enumerate().skip(1).map(|(i, s)| f(i + 1, s.0)).collect() };
+    let bytes = common::stress::rezip(
+        &blank,
+        |name, data| {
+            let s = || String::from_utf8(data.clone()).unwrap();
+            match name {
+                "xl/worksheets/sheet1.xml" => part(sheets[0].1),
+                "xl/workbook.xml" => s().replacen("\"Sheet1\"", &format!("\"{}\"", sheets[0].0), 1).replacen(
+                    "</sheets>",
+                    &(each(&|n, name| format!("<sheet name=\"{name}\" sheetId=\"{n}\" r:id=\"rIdx{n}\"/>")) + "</sheets>"),
+                    1,
+                ),
+                "xl/_rels/workbook.xml.rels" => s().replacen(
+                    "</Relationships>",
+                    &(each(&|n, _| {
+                        format!("<Relationship Id=\"rIdx{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>")
+                    }) + "</Relationships>"),
+                    1,
+                ),
+                "[Content_Types].xml" => s().replacen(
+                    "</Types>",
+                    &(each(&|n, _| {
+                        format!("<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+                    }) + "</Types>"),
+                    1,
+                ),
+                _ => s(),
+            }
+            .into_bytes()
+        },
+        sheets.iter().enumerate().skip(1).map(|(i, s)| (format!("xl/worksheets/{}heet{}.xml", if i == 1 { "S" } else { "s" }, i + 1), part(s.1).into_bytes())).collect(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.xlsx");
+    std::fs::write(&path, bytes).unwrap();
+    let p = path.to_str().unwrap().to_string();
+    (dir, p)
+}
+
+#[test]
+fn xlsx_a_printed_sheet_ref_wins_over_a_sheet_of_that_name() {
+    let row = |v: u32| format!("<row r=\"1\"><c r=\"A1\"><v>{v}</v></c></row>");
+    let (a, b, c) = (row(1), row(2), row(3));
+    let (_d, f) = xlsx_of(&[("Summary", &a), ("S1", &b), ("S2", &c)]);
+    assert_eq!(edit(&f, "set s2.A1 20").reply, "~ s2.A1 20\nsaved made.xlsx");
+    // The name with `!` still means the name, and a number past the last sheet is a name too.
+    assert_eq!(edit(&f, "set S2!A1 30").reply, "~ s3.A1 30\nsaved made.xlsx");
+    let (_d, f) = xlsx_of(&[("Summary", &a), ("S9", &b)]);
+    assert_eq!(edit(&f, "set s9.A1 90").reply, "~ s2.A1 90\nsaved made.xlsx");
+    assert_unchanged_on_error(&f, "set s8.A1 1", "no s8 (2 sheets)");
+}
+
+#[test]
+fn xlsx_a_part_stored_under_another_case_is_saved() {
+    let (_d, f) = xlsx_of(&[("A", ""), ("B", "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>")]);
+    let e = edit(&f, "set s2.A1 2");
+    assert_eq!(e.changed_parts(), set(&["xl/worksheets/Sheet2.xml"]));
+    e.assert_untouched_raw();
+}
+
+#[test]
+fn xlsx_formulas_keep_their_quotes_and_spaces() {
+    let e = edit(XLSX, "set s1.G2 =IF(A2=\"North\", 'Data'!B2 , \"a;b\"); set s1.G3 7");
+    assert!(e.reply.contains("~ s1.G2 =IF(A2=\"North\", 'Data'!B2 , \"a;b\")") || e.reply.contains("+ s1.G2 =IF(A2=\"North\", 'Data'!B2 , \"a;b\")"), "{}", e.reply);
+    let xml = String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    assert!(xml.contains("<f>IF(A2=\"North\", 'Data'!B2 , \"a;b\")</f>"), "{xml}");
+    // Excel won't open a workbook with a formula it can't read.
+    for (f, msg) in [
+        ("=TEXT(B2,'0%')", "double quotes"),
+        ("=SUM(B2:B5", "'(' with no ')'"),
+        ("=SUM(B2:B5))", "')' with no '('"),
+        ("=A2&\"x", "unclosed"),
+    ] {
+        assert_unchanged_on_error(XLSX, &format!("set s1.G2 {f}"), msg);
+    }
+}
+
+#[test]
+fn xlsx_clearing_a_cell_does_not_move_cells_without_a_ref() {
+    let (_d, f) = xlsx_of(&[("A", "<row><c><v>1</v></c><c><v>2</v></c><c><v>3</v></c></row><row><c><v>4</v></c></row>")]);
+    let e = edit(&f, "clear s1.A1");
+    assert_eq!(e.see_after[2..], ["B1 2|3", "A2 4"]);
+    // Nothing after it depends on its place: the cell goes, as before.
+    let e = edit(&f, "clear s1.C1");
+    assert!(!String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap().contains("C1"));
+}
+
+#[test]
+fn xlsx_data_tables_are_not_broken_up() {
+    let (_d, f) = xlsx_of(&[(
+        "A",
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f>A1*2</f><v>2</v></c></row>\
+         <row r=\"2\"><c r=\"A2\"><v>5</v></c><c r=\"B2\"><f t=\"dataTable\" ref=\"B2:B3\" dt2D=\"0\" dtr=\"0\" r1=\"A1\"/><v>10</v></c></row>\
+         <row r=\"3\"><c r=\"A3\"><v>6</v></c><c r=\"B3\"><v>12</v></c></row>",
+    )]);
+    for cell in ["B2", "B3"] {
+        assert_unchanged_on_error(&f, &format!("set s1.{cell} 9"), "is part of data table B2:B3");
+    }
+    edit(&f, "set s1.A3 7");
+}
+
+#[test]
+fn xlsx_text_that_looks_like_an_escape_stays_text() {
+    let e = edit(XLSX, "set s1.G2 '_x0041_b'; set s1.G3 'a\r\nb'");
+    let xml = String::from_utf8(Edited::part(&e.after, "xl/worksheets/sheet1.xml").data.clone()).unwrap();
+    // Excel reads `_x0041_` as "A" and writes a literal one this way.
+    assert!(xml.contains(">_x005F_x0041_b</t>") && xml.contains(">a\nb</t>"), "{xml}");
+    assert!(e.see_after.iter().any(|l| l.contains("_x0041_b") && !l.contains("005F")), "{:?}", e.see_after);
+}
+
+/// Each delete alone is fine, but a cell without a paragraph is a file Word calls corrupt.
+#[test]
+fn docx_a_batch_cannot_delete_every_paragraph_of_a_cell() {
+    let (_d, path) = tmp_copy(DOCX);
+    filecrew::run_do(&path, "insert t1.r2.c3.p1 'second'", &DoOpts { dry: false, out: None }).unwrap();
+    let f = path.to_str().unwrap();
+    assert_unchanged_on_error(f, "delete t1.r2.c3.p1; delete t1.r2.c3.p2", "op 2 `delete t1.r2.c3.p2`: this batch deletes every paragraph of t1.r2.c3");
+    let e = edit(f, "insert t1.r2.c3.p2 'third'; delete t1.r2.c3.p1; delete t1.r2.c3.p2");
+    assert!(e.see_after.contains(&"  r2 North|35%|third".to_string()), "{:?}", e.see_after);
+}
+

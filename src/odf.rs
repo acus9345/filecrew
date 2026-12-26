@@ -12,7 +12,7 @@
 //! - [`Styles`] indexes the style definitions of `content.xml` and `styles.xml`.
 
 use crate::pkg::Package;
-use crate::xml::{Doc, esc_attr, esc_text};
+use crate::xml::{Doc, esc_attr, esc_text, flatten_markup};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 
@@ -425,34 +425,6 @@ impl Walk<'_, '_> {
             l.elem = Some(c);
         }
     }
-}
-
-/// Text of a markup fragment with comments and processing instructions
-/// dropped and CDATA sections unwrapped.
-fn flatten_markup(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('<') {
-        out.push_str(&unescape(&rest[..i]));
-        rest = &rest[i..];
-        if let Some(r) = rest.strip_prefix("<![CDATA[") {
-            let end = r.find("]]>").unwrap_or(r.len());
-            out.push_str(&r[..end]);
-            rest = r.get(end + 3..).unwrap_or("");
-        } else if let Some(r) = rest.strip_prefix("<!--") {
-            rest = r.find("-->").map_or("", |e| &r[e + 3..]);
-        } else if let Some(r) = rest.strip_prefix("<?") {
-            rest = r.find("?>").map_or("", |e| &r[e + 2..]);
-        } else {
-            break;
-        }
-    }
-    out.push_str(&unescape(rest));
-    out
-}
-
-fn unescape(s: &str) -> String {
-    quick_xml::escape::unescape(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
 }
 
 /// Write `s` as ODF inline content: `\t` → `text:tab`, `\n` → `text:line-break`,

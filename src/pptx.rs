@@ -1250,6 +1250,10 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
     let raws = load(pkg)?;
     let deck = Deck::new(&raws)?;
     let mut patches: BTreeMap<Key, Vec<Patch>> = BTreeMap::new();
+    // Text bodies that lost paragraphs (which, and the last op that cut one),
+    // and those that got a new one.
+    let mut emptied: BTreeMap<(Key, usize), (HashSet<usize>, usize)> = BTreeMap::new();
+    let mut filled: HashSet<(Key, usize)> = HashSet::new();
     let mut lines: Vec<String> = Vec::new();
     // (line index, part, patch index, quoted text) for inserts, whose ref is known only after applying.
     let mut inserted: Vec<(usize, Key, usize, String)> = Vec::new();
@@ -1409,6 +1413,7 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                     inserted.push((lines.len(), key, pi.unwrap_or(0), q(line, 60)));
                     lines.push(String::new());
                 }
+                filled.insert((key, body));
                 let last = v.paras(body).last().copied() == Some(node);
                 if before || !last {
                     shifted.push(t.label.clone());
@@ -1429,6 +1434,10 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
                         if paras.len() <= 1 {
                             bail!("{}: {label} is the only paragraph in its text; PowerPoint needs one. Use replace {label} '' to empty it", ctx());
                         }
+                        // Several deletes can empty the text together, too.
+                        let gone = emptied.entry((key, body)).or_default();
+                        gone.0.insert(node);
+                        gone.1 = i;
                         if v.animation(owner) == Anim::Text {
                             bail!("{}: {label} belongs to text that animates paragraph by paragraph; deleting one would break the animation", ctx());
                         }
@@ -1467,6 +1476,15 @@ pub fn plan(pkg: &Package, ops: &[Op]) -> Result<Plan> {
 
     if patches.values().all(Vec::is_empty) {
         return Ok(Plan { lines, changes: Changes::default() });
+    }
+    for (&(key, body), (gone, op)) in &emptied {
+        if !filled.contains(&(key, body)) && deck.view(key.0, key.1).paras(body).iter().all(|p| gone.contains(p)) {
+            bail!(
+                "op {} `{}`: this batch deletes every paragraph of one text; PowerPoint needs one. Empty the last one with replace <ref> ''",
+                op + 1,
+                ops[*op].source
+            );
+        }
     }
     let mut news: BTreeMap<Key, (Vec<u8>, Vec<usize>)> = BTreeMap::new();
     for (&key, ps) in &patches {

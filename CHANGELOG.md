@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- xlsx, ods: `set s1.B1 =IF(A1="x", 1, 2)` writes that formula. Quotes inside a formula were dropped and the result was stored as text (`=IF(A1=x,1,2)`), and a space ended it. The formula now runs to the end of the op, as written. A formula Excel can't read (unbalanced parentheses, text in single quotes) is refused, since one such cell stops Excel from opening the file.
+- xlsx, ods: `s2` in a ref is always the sheet `see` prints as `s2`. When another sheet was named "S2", an edit went to that one. `S2!A1` still means the sheet with that name.
+- xlsx: clearing a cell in a row whose cells have no `r` attribute no longer moves the cells after it one column left.
+- xlsx: cells of a what-if data table are refused, like those of an array formula; an edit used to replace the whole table with fixed numbers.
+- xlsx: text such as `_x0041_` is written escaped (Excel read it as `A`), and `see` shows stored escapes such as `_x000D_` as the characters they stand for.
+- xlsx: a part whose name in the ZIP differs in case from its relationship can be saved; the save failed with "specified file not found in archive".
+- xlsx `see`: a filled-right formula shows whole-column and whole-row ranges shifted (`SUM(B:B)`), and table column names such as `T[Q1]` unshifted.
+- docx, pptx: a batch that deletes every paragraph of a table cell or a text shape is refused. Each delete was checked on its own, and Word and PowerPoint can't open the result.
+- docx, pptx, xlsx: comments and CDATA sections inside a text element are read as XML means them, not as visible text.
+- A Windows line end inside quotes is one line break in every format.
+
 ## 0.3.0 — 2026-12-18
 
 ### Added

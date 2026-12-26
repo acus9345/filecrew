@@ -94,7 +94,49 @@ pub(crate) fn find_style(styles: &[(String, String)], want: &str) -> Option<Stri
     })
 }
 
-// ---------- spreadsheet addresses ----------
+// ---------- spreadsheet addresses and formulas ----------
+
+/// Refuse a formula that can't be one, since a spreadsheet app reports the
+/// whole file as damaged when it can't read a formula in it: unbalanced
+/// parentheses, an open quote, or text in single quotes, which only name sheets.
+pub(crate) fn check_formula(f: &str) -> Result<()> {
+    let ch: Vec<char> = f.chars().collect();
+    let (mut open, mut brackets, mut i) = (0usize, 0usize, 0);
+    while i < ch.len() {
+        let c = ch[i];
+        i += 1;
+        match c {
+            // Inside `Table1[...]` a quote is an escape and parentheses are text.
+            '\'' if brackets > 0 => i += 1,
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            '"' | '\'' if brackets == 0 => {
+                loop {
+                    match ch.get(i) {
+                        None => bail!("the formula has an unclosed {c} quote"),
+                        Some(&d) if d == c && ch.get(i + 1) == Some(&c) => i += 2,
+                        Some(&d) if d == c => break,
+                        Some(_) => i += 1,
+                    }
+                }
+                i += 1;
+                if c == '\'' && ch.get(i) != Some(&'!') {
+                    bail!("text inside a formula goes in double quotes; single quotes are only for sheet names, as in 'My Sheet'!A1");
+                }
+            }
+            '(' if brackets == 0 => open += 1,
+            ')' if brackets == 0 => match open.checked_sub(1) {
+                Some(n) => open = n,
+                None => bail!("the formula has a ')' with no '('"),
+            },
+            _ => {}
+        }
+    }
+    if open > 0 {
+        bail!("the formula has a '(' with no ')' (arguments are separated by ',')");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Range {

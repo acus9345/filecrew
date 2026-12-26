@@ -605,3 +605,11 @@ fn office_opens_edited_pptx() {
         assert!(text.contains(want), "PowerPoint did not read {want:?}:\n{text}");
     }
 }
+
+/// Each delete alone is fine, but PowerPoint can't open text without a paragraph.
+#[test]
+fn a_batch_cannot_delete_every_paragraph_of_a_text() {
+    assert_unchanged_on_error(DECK, "delete sl2.sh2.p1; delete sl2.sh2.p2", "op 2 `delete sl2.sh2.p2`: this batch deletes every paragraph");
+    let e = edit(DECK, "insert sl2.sh2.p2 'New'; delete sl2.sh2.p1; delete sl2.sh2.p2");
+    assert!(e.reply.contains("\"New\""), "{}", e.reply);
+}
